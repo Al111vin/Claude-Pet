@@ -1,0 +1,9 @@
+{
+  "note": "复制成 usage_calibration.json, 换成你自己在 claude.ai/settings/usage 上看到的读数。percent = 已用的百分比; resets_at = 重置时间; measured_at = 你看的时间。时间写本地时间即可, 末尾带 Z 的是 UTC。",
+  "samples": [
+    {"window": "five_hour", "percent": 12, "resets_at": "2026-11-29T15:10:00", "measured_at": "2026-11-29T11:20:00"},
+    {"window": "seven_day", "percent": 9, "resets_at": "2026-12-04T01:00:00", "measured_at": "2026-11-29T11:20:00"},
+    {"window": "five_hour", "percent": 31, "resets_at": "2026-11-29T15:10:00", "measured_at": "2026-11-29T13:45:00"},
+    {"window": "seven_day", "percent": 11, "resets_at": "2026-12-04T01:00:00", "measured_at": "2026-11-29T13:45:00"}
+  ]
+}

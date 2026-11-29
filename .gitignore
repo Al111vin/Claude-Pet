@@ -1,0 +1,8 @@
+# 每个人自己的设置和数据, 不上传
+pet_settings.json
+usage_calibration.json
+pet_error.log
+
+# Python 缓存
+__pycache__/
+*.pyc

@@ -1,0 +1,81 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Users\\YOU\\AppData\\Local\\Programs\\Python\\Launcher\\py.exe",
+            "args": ["C:\\Users\\YOU\\.claude\\hooks\\claude_pet_status.py", "running"],
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Users\\YOU\\AppData\\Local\\Programs\\Python\\Launcher\\py.exe",
+            "args": ["C:\\Users\\YOU\\.claude\\hooks\\claude_pet_status.py", "running"],
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Users\\YOU\\AppData\\Local\\Programs\\Python\\Launcher\\py.exe",
+            "args": ["C:\\Users\\YOU\\.claude\\hooks\\claude_pet_status.py", "notify"],
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Users\\YOU\\AppData\\Local\\Programs\\Python\\Launcher\\py.exe",
+            "args": ["C:\\Users\\YOU\\.claude\\hooks\\claude_pet_status.py", "done"],
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Users\\YOU\\AppData\\Local\\Programs\\Python\\Launcher\\py.exe",
+            "args": ["C:\\Users\\YOU\\.claude\\hooks\\claude_pet_status.py", "failed"],
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Users\\YOU\\AppData\\Local\\Programs\\Python\\Launcher\\py.exe",
+            "args": ["C:\\Users\\YOU\\.claude\\hooks\\claude_pet_status.py", "idle"],
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

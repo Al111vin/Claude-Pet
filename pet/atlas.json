@@ -1,0 +1,123 @@
+{
+  "format": "Claude girl desktop companion sprite atlas",
+  "image": "claude-girl-atlas.png",
+  "width": 3072,
+  "height": 5632,
+  "columns": 8,
+  "rows": 11,
+  "cell_width": 384,
+  "cell_height": 512,
+  "origin": "top-left",
+  "indexing": "Rows are 1-based; frame indices are 0-based, left-to-right.",
+  "background": "transparent RGBA",
+  "total_frames": 73,
+  "empty_cells": 15,
+  "ground_baseline_y_in_cell": 484,
+  "jump_offsets_y": [
+    0,
+    -26,
+    -72,
+    -29,
+    0
+  ],
+  "running_airborne_offsets_y": [
+    0,
+    0,
+    0,
+    -12,
+    0,
+    0,
+    0,
+    -12
+  ],
+  "states": [
+    {
+      "state": "idle",
+      "row": 1,
+      "frames": 6,
+      "frame_duration_ms": 180
+    },
+    {
+      "state": "running-right",
+      "row": 2,
+      "frames": 8,
+      "frame_duration_ms": 110
+    },
+    {
+      "state": "running-left",
+      "row": 3,
+      "frames": 8,
+      "frame_duration_ms": 110
+    },
+    {
+      "state": "waving",
+      "row": 4,
+      "frames": 4,
+      "frame_duration_ms": 180
+    },
+    {
+      "state": "jumping",
+      "row": 5,
+      "frames": 5,
+      "frame_duration_ms": 130
+    },
+    {
+      "state": "failed",
+      "row": 6,
+      "frames": 8,
+      "frame_duration_ms": 180
+    },
+    {
+      "state": "waiting",
+      "row": 7,
+      "frames": 6,
+      "frame_duration_ms": 180
+    },
+    {
+      "state": "running",
+      "row": 8,
+      "frames": 6,
+      "frame_duration_ms": 180
+    },
+    {
+      "state": "review",
+      "row": 9,
+      "frames": 6,
+      "frame_duration_ms": 180
+    },
+    {
+      "state": "look",
+      "row": 10,
+      "frames": 8,
+      "frame_duration_ms": 260,
+      "gaze_degrees_clockwise_from_up": [
+        0,
+        22.5,
+        45,
+        67.5,
+        90,
+        112.5,
+        135,
+        157.5
+      ]
+    },
+    {
+      "state": "look",
+      "row": 11,
+      "frames": 8,
+      "frame_duration_ms": 260,
+      "gaze_degrees_clockwise_from_up": [
+        180,
+        202.5,
+        225,
+        247.5,
+        270,
+        292.5,
+        315,
+        337.5
+      ]
+    }
+  ],
+  "gaze": "Screen-plane targets. 0=up,90=screen right,180=down,270=screen left. Torso and book fixed.",
+  "generation": "Built-in image_gen; deterministic cell extraction, alpha cleanup and atlas registration."
+}

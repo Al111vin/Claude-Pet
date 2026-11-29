@@ -1,0 +1,35 @@
+# Claude 桌宠
+
+- 名字：中文界面叫“克劳德”，英文界面叫 Claude（`TEXT` 里的 `pet_name`、`tray_name`）。
+- `desktop_pet.py`：桌宠本体（Tkinter + Pillow，逐像素透明窗口）。用 `pyw desktop_pet.py` 运行；开机自启的快捷方式在 Windows“启动”文件夹里，名为 `Claude Pet.lnk`。
+- `claude_art.py`：代码画的备用形象。`pet/atlas.png` + `pet/atlas.json` 存在时优先用 Codex 生成的图集（8 列 x 11 行）。
+- 状态联动：`~/.claude/settings.json` 里的钩子调用 `~/.claude/hooks/claude_pet_status.py`，写 `~/.claude/pet_status.json`（工作状态）和 `~/.claude/pet_tasks.json`（任务进度）。项目里的 `hooks/claude_pet_status.py` 是它的副本（给别人用），改钩子时两边一起改；钩子配置改了也要同步 `hooks/settings.example.json`。
+- 界面文字：都在 `desktop_pet.py` 的 `TEXT` 里（`zh` / `en` 两套，键要一一对应），代码里用 `tr("键")` 取。右键菜单“语言”切换，存在 `pet_settings.json` 的 `lang`。
+- 额度显示的是“还剩多少”（100% − 估算的已用量），剩 20% / 5% 时各提醒一次。
+- 任务显示（`Pet.task_visible`）：全部做完后头顶卡片的“全部完成”只亮 1 分钟（`TASK_DONE_SECS`），然后卡片和详细面板里都收起；没做完但 20 分钟没动静也收起（`TASK_IDLE_SECS`），除非 Claude 正在忙这个会话（按 `pet_status.json` 里的 `session` 判断）。面板没有任务时整块不显示，只剩额度和按钮。
+- 待机不抖：图集里 6 张 idle 帧是分开画的，相邻两帧轮廓差 6–9%，轮着播就像一直在抖。所以待机只站一张（`AtlasArt.steady_idle`）：眼睛跟着鼠标时用 look 那 16 帧（同一张画，只有眼睛和头在转；`Pet.update_look` 多留 4° 余量，鼠标在两个方向中间时不来回跳），关了“眼睛跟着鼠标”就用 idle 第 0 帧。平时随机动作只有待机（15–40 秒）、打盹、挥手（`next_action`），不随机播工作 / 等待 / 看书 / 跳。Claude 做完了（先跳一下）和“轮到你”（`CALM_STATUS`）也安静站着，只有工作中和要你确认时才播动画。
+- 自动隐藏界面（默认开，`pet_settings.json` 的 `autohide`，右键菜单“自动隐藏界面”可关）：详细面板、头顶卡片、工具条平时都不画，只剩人物；鼠标在她身上停 0.2 秒（`HOVER_SHOW_SECS`）才出来，出来以后整块界面范围内都算在她身上（`hover_box`），离开 0.8 秒（`HOVER_HIDE_SECS`）收起。每帧读鼠标位置来判断（`Pet.poll_hover`），不靠鼠标事件，鼠标停着不动也不会收。窗口照样留着面板的位置，只是不画，所以出来、收起时她不会跳。说话气泡不受影响，界面收着时照常冒出来。
+- 隐藏：右键菜单“隐藏到托盘”（`Pet.hide` / `show_pet`），只留右下角托盘图标（`TrayIcon`：自己的线程和消息循环，事件经队列交给主循环）。单击图标显示/隐藏，右键图标是“显示/隐藏、退出”；再运行一次程序也会叫她出来（新进程按窗口类名 `ClaudeDesktopPetTray` 找到托盘窗口发消息后自己退出）。
+- 重启桌宠别强杀（托盘会留个空壳图标）：`taskkill /pid <pythonw 的 pid>`（不加 /F）或给托盘窗口发 WM_CLOSE，她会正常退出并记住位置和详细面板是否展开（`pet_settings.json` 的 `cx`、`panel`），再从“启动”文件夹的快捷方式打开。用户习惯让面板保持展开（平时自动隐藏，鼠标放到她身上时看额度和任务），别在重启时把它弄收起。
+
+## 校准额度估算
+
+桌宠拿不到真实的套餐额度，它用 `usage_calibration.json` 里的真实读数，拟合“百分比 = 本地看不到的用量 + 本地加权用量 / 额度”来估算。
+用户说“校准桌宠用量”时：
+
+1. 用 `get_usage` 工具读当前的 5 小时和每周额度（percentUsed、resetsAt）。
+2. 往 `usage_calibration.json` 的 `samples` 里追加两条（没有这个文件就照 `usage_calibration.example.json` 新建）：
+   `{"window": "five_hour" 或 "seven_day", "percent": 整数, "resets_at": resetsAt, "measured_at": 现在的 UTC 时间}`。
+3. 同一个窗口里的读数越多、跨度越大，估算越准；超过 7 天的读数会自动失效。
+
+官方规则（2026-11-28 用读数核对过）：
+- 5 小时窗口从上个窗口重置后第一次请求所在的 10 分钟整点开始（16:16 发消息 → 16:10–21:10）。重置后没再用过，就显示 0%。请求时间取对话记录里的 `api-request` 行。
+- 加权：缓存读取按 0.04 算（`READ_WEIGHT`，不是 API 价格的 0.1），Haiku 打 0.2 折，Sonnet 打 0.6 折。按 0.1 算时，估算只有官方的一半左右。
+
+## 上传 GitHub
+
+- `pet_settings.json`、`usage_calibration.json`、`pet_error.log` 是个人数据，在 `.gitignore` 里，别提交，也别把里面的内容写进 README 或示例文件。
+- 给别人看的说明在 `README.md`（中文在前，后面有英文简版）。改了功能、钩子或安装方式，要同步改 README。
+- 预览图 `docs/preview.png` 用 `py docs/make_preview.py` 重新生成：在屏幕外开桌宠，任务和额度都是假数据。别拿真窗口截图，会带上真实的任务和额度。
+- 许可：代码用 MIT（`LICENSE`），克劳德的形象用 CC BY-NC 4.0（`pet/LICENSE.md`）。
+- 这台电脑没装独立的 Git：命令行用 GitHub Desktop 自带的 `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`（不在 PATH 上），提交、推送在 GitHub Desktop 里做。
