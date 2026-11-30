@@ -4,7 +4,7 @@
 - `desktop_pet.py`：桌宠本体（Tkinter + Pillow，逐像素透明窗口）。用 `pyw desktop_pet.py` 运行；开机自启的快捷方式在 Windows“启动”文件夹里，名为 `Claude Pet.lnk`。
 - `claude_art.py`：代码画的备用形象。`pet/atlas.png` + `pet/atlas.json` 存在时优先用 Codex 生成的图集（8 列 x 11 行）。
 - 状态联动：`~/.claude/settings.json` 里的钩子调用 `~/.claude/hooks/claude_pet_status.py`，写 `~/.claude/pet_status.json`（工作状态）和 `~/.claude/pet_tasks.json`（任务进度）。项目里的 `hooks/claude_pet_status.py` 是它的副本（给别人用），改钩子时两边一起改；钩子配置改了也要同步 `hooks/settings.example.json`。
-- 界面文字：都在 `desktop_pet.py` 的 `TEXT` 里（`zh` / `en` 两套，键要一一对应），代码里用 `tr("键")` 取。右键菜单“语言”切换，存在 `pet_settings.json` 的 `lang`。
+- 界面文字：都在 `desktop_pet.py` 的 `TEXT` 里（`zh` / `en` 两套，键要一一对应），代码里用 `tr("键")` 取。右键菜单“语言”切换，存在 `pet_settings.json` 的 `lang`。还没存过 `lang` 时（第一次打开）按 Windows 显示语言选（`system_lang`）：中文系统用 zh，其他都用 en。
 - 额度显示的是“还剩多少”（100% − 估算的已用量），剩 20% / 5% 时各提醒一次。
 - 任务显示（`Pet.task_visible`）：全部做完后头顶卡片的“全部完成”只亮 1 分钟（`TASK_DONE_SECS`），然后卡片和详细面板里都收起；没做完但 20 分钟没动静也收起（`TASK_IDLE_SECS`），除非 Claude 正在忙这个会话（按 `pet_status.json` 里的 `session` 判断）。面板没有任务时整块不显示，只剩额度和按钮。
 - 待机不抖：图集里 6 张 idle 帧是分开画的，相邻两帧轮廓差 6–9%，轮着播就像一直在抖。所以待机只站一张（`AtlasArt.steady_idle`）：眼睛跟着鼠标时用 look 那 16 帧（同一张画，只有眼睛和头在转；`Pet.update_look` 多留 4° 余量，鼠标在两个方向中间时不来回跳），关了“眼睛跟着鼠标”就用 idle 第 0 帧。平时随机动作只有待机（15–40 秒）、打盹、挥手（`next_action`），不随机播工作 / 等待 / 看书 / 跳。Claude 做完了（先跳一下）和“轮到你”（`CALM_STATUS`）也安静站着，只有工作中和要你确认时才播动画。
@@ -15,7 +15,7 @@
 ## 校准额度估算
 
 桌宠拿不到真实的套餐额度，它用 `usage_calibration.json` 里的真实读数，拟合“百分比 = 本地看不到的用量 + 本地加权用量 / 额度”来估算。
-用户说“校准桌宠用量”时：
+用户说“校准桌宠用量”（英文 README 里写的是 “calibrate the pet's usage”）时：
 
 1. 用 `get_usage` 工具读当前的 5 小时和每周额度（percentUsed、resetsAt）。
 2. 往 `usage_calibration.json` 的 `samples` 里追加两条（没有这个文件就照 `usage_calibration.example.json` 新建）：
@@ -29,7 +29,8 @@
 ## 上传 GitHub
 
 - `pet_settings.json`、`usage_calibration.json`、`pet_error.log` 是个人数据，在 `.gitignore` 里，别提交，也别把里面的内容写进 README 或示例文件。
-- 给别人看的说明在 `README.md`（中文在前，后面有英文简版）。改了功能、钩子或安装方式，要同步改 README。
-- 预览图 `docs/preview.png` 用 `py docs/make_preview.py` 重新生成：在屏幕外开桌宠，任务和额度都是假数据。别拿真窗口截图，会带上真实的任务和额度。
+- 给别人看的说明以英文为主：`README.md` 是英文版，`README.zh-CN.md` 是中文版，顶上互相链接，两份内容要一致。改了功能、钩子或安装方式，两份都要改。`pet/LICENSE.md`（英文在前）、示例文件里的说明、`.gitignore` 的注释也用英文。
+- 预览图用 `docs/make_preview.py` 重新生成：`py docs/make_preview.py` 出英文界面的 `docs/preview.png`（`README.md` 用），`py docs/make_preview.py zh` 出中文界面的 `docs/preview.zh-CN.png`（`README.zh-CN.md` 用）。在屏幕外开桌宠，任务和额度都是假数据。别拿真窗口截图，会带上真实的任务和额度。
 - 许可：代码用 MIT（`LICENSE`），克劳德的形象用 CC BY-NC 4.0（`pet/LICENSE.md`）。
 - 这台电脑没装独立的 Git：命令行用 GitHub Desktop 自带的 `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`（不在 PATH 上），提交、推送在 GitHub Desktop 里做。
+- 仓库是公开的 https://github.com/Al111vin/Claude-Pet 。提交署名用 Al111vin + GitHub 隐私邮箱（只设在这个仓库的 `.git/config` 里），别换成全局设置里的邮箱。

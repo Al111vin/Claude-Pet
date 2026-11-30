@@ -1,8 +1,8 @@
-# 每个人自己的设置和数据, 不上传
+# Personal settings and data, never committed
 pet_settings.json
 usage_calibration.json
 pet_error.log
 
-# Python 缓存
+# Python cache
 __pycache__/
 *.pyc

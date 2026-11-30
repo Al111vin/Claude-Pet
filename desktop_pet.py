@@ -170,6 +170,15 @@ def set_lang(code):
     LANG = code if code in TEXT else "zh"
 
 
+def system_lang():
+    """还没存过语言(第一次打开)时用: Windows 显示语言是中文(简体、繁体都算)就用中文, 其他都用英文。"""
+    try:
+        langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+    except Exception:
+        return "en"
+    return "zh" if langid & 0x3FF == 0x04 else "en"   # 低 10 位是主语言, 0x04 = 中文
+
+
 def fmt_reset(ts, weekly):
     """额度重置时间: 5 小时窗口显示几点, 每周窗口显示日期。"""
     dt = datetime.fromtimestamp(round(ts / 60) * 60)
@@ -1380,7 +1389,7 @@ class Pet:
         self.k = root.winfo_fpixels("1i") / 96.0
 
         st = load_settings()
-        set_lang(st.get("lang", "zh"))
+        set_lang(st.get("lang") or system_lang())
         self.scale = min(SCALE_MAX, max(SCALE_MIN, float(st.get("scale", 1.0))))
         self.scale_target = self.scale
         self.follow = bool(st.get("follow", True))

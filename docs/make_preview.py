@@ -1,6 +1,8 @@
-"""重新生成 README 里的预览图 docs/preview.png: 左边是平时(只有她 + 一个气泡), 右边是鼠标放上去以后(详细面板 + 工具条)。
+"""重新生成 README 里的预览图: 左边是平时(只有她 + 一个气泡), 右边是鼠标放上去以后(详细面板 + 工具条)。
 任务和额度都是假的演示数据。在屏幕外开桌宠: 不显示窗口, 不加托盘, 不改设置, 不读对话记录。
-用法(在仓库文件夹里):  py docs/make_preview.py"""
+用法(在仓库文件夹里):
+    py docs/make_preview.py       英文界面 → docs/preview.png (README.md 用)
+    py docs/make_preview.py zh    中文界面 → docs/preview.zh-CN.png (README.zh-CN.md 用)"""
 import os
 import queue
 import sys
@@ -12,7 +14,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import desktop_pet as dp  # noqa: E402
 
-OUT = os.path.join(HERE, "preview.png")
+LANG = sys.argv[1] if len(sys.argv) > 1 else "en"
+if LANG not in ("en", "zh"):
+    sys.exit("用法: py docs/make_preview.py [en|zh]")
+OUT = os.path.join(HERE, "preview.png" if LANG == "en" else "preview.zh-CN.png")
+DEMO = {  # 假任务: 标题和四个步骤
+    "en": ("Travel photos", ["Sort by date", "Delete blurry shots", "Pick 3 per place", "Make a photo album"]),
+    "zh": ("旅行照片", ["按日期分好文件夹", "删掉重复和拍糊的", "每个地方挑三张", "做成相册网页"]),
+}
 
 
 class DummyTray:
@@ -26,12 +35,12 @@ class DummyTray:
         pass
 
 
-dp.set_lang("zh")
+dp.set_lang(LANG)
 dp.work_area = lambda root: (-7000, -3000, -4000, -1200)          # 窗口放在屏幕外
 dp.save_settings = lambda d: None
 dp.TrayIcon = DummyTray
 dp.make_tray_icon = lambda prov: None
-dp.load_settings = lambda: {"scale": 1.0, "follow": False, "remind": False, "card": True, "lang": "zh",
+dp.load_settings = lambda: {"scale": 1.0, "follow": False, "remind": False, "card": True, "lang": LANG,
                             "wander": False, "panel": True, "autohide": True}
 dp.LocalUsage.refresh_async = lambda self: None          # 不读真的对话记录, 额度用下面的假数据
 orig_say = dp.Pet.say
@@ -42,9 +51,9 @@ now = time.time()
 p.poll_tasks = lambda now: None
 p.poll_status = lambda now: None
 p.status_action = None
-steps = [("按日期分好文件夹", "completed"), ("删掉重复和拍糊的", "completed"),
-         ("每个地方挑三张", "in_progress"), ("做成相册网页", "pending")]
-p.task_info = {"title": "旅行照片", "done": 2, "total": 4, "cwd": "", "updated": now, "current": steps[2][0],
+title, names = DEMO[LANG]
+steps = list(zip(names, ["completed", "completed", "in_progress", "pending"]))
+p.task_info = {"title": title, "done": 2, "total": 4, "cwd": "", "updated": now, "current": steps[2][0],
                "items": [{"content": c, "status": s} for c, s in steps]}
 p.usage.summary = {"today": {"tokens": 2_350_000, "requests": 120, "cache": 0},
                    "h5": {"tokens": 900_000, "requests": 40, "cache": 0},
@@ -70,7 +79,7 @@ def pump(secs):
 POINTER[0] = (int(p.x) - 600, int(p.y) - 600)          # 鼠标不在她身上
 pump(0.8)
 dp.Pet.say = orig_say
-p.say("嗨，我是克劳德~", 10)
+p.say(dp.TEXT[LANG]["click_lines"][0], 10)
 pump(0.4)
 plain = shots[-1]
 p.bubble_until = 0
