@@ -21,6 +21,9 @@ import os
 import queue
 import random
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -39,13 +42,21 @@ try:
 except Exception:
     pass
 
+VERSION = "1.0.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
+FROZEN = bool(getattr(sys, "frozen", False))            # 打包成 exe 运行(见 ClaudePet.spec)
+APP_DIR = os.path.dirname(sys.executable) if FROZEN else HERE           # exe 所在文件夹 / 源码文件夹
+ASSET_DIR = getattr(sys, "_MEIPASS", HERE)                              # 图集这些素材: 打包版在包里
+# 设置、读数、错误日志: 源码版放在仓库文件夹里; 打包版放 %APPDATA%\Claude Pet (exe 可能在只读或会被删的地方)
+DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Claude Pet") if FROZEN else HERE
+if FROZEN:
+    os.makedirs(DATA_DIR, exist_ok=True)
 TICK_MS = 40
 CHAR_HEIGHT = 220                      # “中”号时人物高度(像素, 100% 屏幕缩放下)
 SIZE_PRESETS = [("size_s", 0.7), ("size_m", 1.0), ("size_l", 1.35), ("size_xl", 1.7)]   # (文字键, 倍数)
 SCALE_MIN, SCALE_MAX = 0.5, 2.2
-SETTINGS_FILE = os.path.join(HERE, "pet_settings.json")
-ATLAS_FILE = os.path.join(HERE, "pet", "atlas.png")
+SETTINGS_FILE = os.path.join(DATA_DIR, "pet_settings.json")
+ATLAS_FILE = os.path.join(ASSET_DIR, "pet", "atlas.png")
 STATUS_FILE = os.path.join(os.path.expanduser("~"), ".claude", "pet_status.json")
 TASK_FILE = os.path.join(os.path.expanduser("~"), ".claude", "pet_tasks.json")
 CLAUDE_APP_ID = "Claude_pzs8sxrjxfjjc!Claude"            # 桌面版 Claude 的应用编号(用来唤到前台)
@@ -57,9 +68,9 @@ HOVER_SHOW_SECS = 0.2                                    # 自动隐藏界面时
 HOVER_HIDE_SECS = 0.8                                    # 鼠标离开界面这么久后收起
 PROJECTS_DIR = os.path.join(os.path.expanduser("~"), ".claude", "projects")   # Claude Code 对话记录
 USAGE_WINDOW = 7 * 86400                                 # 本地用量统计最近 7 天
-CALIB_FILE = os.path.join(HERE, "usage_calibration.json")   # 真实额度读数(用来推算额度大小)
+CALIB_FILE = os.path.join(DATA_DIR, "usage_calibration.json")   # 真实额度读数(用来推算额度大小)
 WINDOW_LEN = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
-LOG_FILE = os.path.join(HERE, "pet_error.log")
+LOG_FILE = os.path.join(DATA_DIR, "pet_error.log")
 WATER_EVERY = 45 * 60
 STAND_EVERY = 60 * 60
 CACHE_BYTES = 160 * 1024 * 1024
@@ -110,6 +121,11 @@ TEXT = {
         "m_hide": "隐藏到托盘", "back": "我回来啦~", "m_autohide": "自动隐藏界面",
         "tray_name": "克劳德", "tray_show": "显示克劳德", "tray_hide": "隐藏克劳德", "hdr_input": "轮到你",
         "tray_left": "5 小时额度剩 {p}%", "tray_click_show": "单击显示", "tray_click_hide": "单击隐藏",
+        "m_connect": "连接 Claude Code", "m_autostart": "开机自启",
+        "hooks_on": "连好啦！新开一个 Claude Code 会话就能联动~", "hooks_off": "已经和 Claude Code 断开了",
+        "hooks_err_json": "settings.json 格式不对，我没敢动它", "hooks_err_hook": "找不到钩子程序…",
+        "hooks_err_io": "写不进 settings.json…",
+        "autostart_on": "好哒，开机我就来陪你~", "autostart_off": "开机就不自己出来啦", "autostart_fail": "开机自启没设置成…",
     },
     "en": {
         "pet_name": "Claude",
@@ -154,6 +170,13 @@ TEXT = {
         "tray_name": "Claude", "tray_show": "Show Claude", "tray_hide": "Hide Claude", "hdr_input": "Your turn",
         "tray_left": "{p}% of 5-hour limit left", "tray_click_show": "Click to show",
         "tray_click_hide": "Click to hide",
+        "m_connect": "Connect to Claude Code", "m_autostart": "Start with Windows",
+        "hooks_on": "Connected! Start a new Claude Code session to link up~",
+        "hooks_off": "Disconnected from Claude Code",
+        "hooks_err_json": "settings.json isn't valid JSON, so I left it alone",
+        "hooks_err_hook": "Can't find the hook program…", "hooks_err_io": "Couldn't write settings.json…",
+        "autostart_on": "Okay, I'll start with Windows~", "autostart_off": "I won't start with Windows anymore",
+        "autostart_fail": "Couldn't change the startup setting…",
     },
 }
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -424,9 +447,10 @@ def _tray_prototypes():
         fn.restype, fn.argtypes = res, args
 
 
-def make_tray_icon(provider):
-    """托盘图标: 从 idle 第一帧截出她的脸, 裁成圆形, 存成多尺寸 .ico(放在临时文件夹)。返回路径。"""
-    img = provider.frame("idle", 0, None, False, False, 480)
+def make_tray_icon(provider, path=None, sizes=(64, 48, 40, 32, 24, 20, 16)):
+    """托盘图标: 从 idle 第一帧截出她的脸, 裁成圆形, 存成多尺寸 .ico(默认放在临时文件夹)。返回路径。
+    打包时也用它做 exe 的图标(见 ClaudePet.spec, 尺寸到 256)。"""
+    img = provider.frame("idle", 0, None, False, False, max(480, max(sizes) * 4))
     a = img.getchannel("A")
     x0, y0, x1, y1 = a.getbbox() or (0, 0, img.width, img.height)
     h = y1 - y0
@@ -436,7 +460,7 @@ def make_tray_icon(provider):
     left, top = round(cx - side / 2), y0 + round(h * 0.05)
     face = img.crop((left, top, left + side, top + side))
     icons = []
-    for s in (64, 48, 40, 32, 24, 20, 16):
+    for s in sizes:
         ic = face.convert("RGBa").resize((s, s), Image.LANCZOS).convert("RGBA")
         if s <= 24:
             ic = ic.filter(ImageFilter.UnsharpMask(radius=0.6, percent=60, threshold=1))   # 小图稍微锐化
@@ -444,7 +468,7 @@ def make_tray_icon(provider):
         ImageDraw.Draw(mask).ellipse((0, 0, s * 4 - 1, s * 4 - 1), fill=255)
         ic.putalpha(Image.composite(ic.getchannel("A"), Image.new("L", (s, s), 0), mask.resize((s, s), Image.LANCZOS)))
         icons.append(ic)
-    path = os.path.join(tempfile.gettempdir(), "claude_pet_tray.ico")
+    path = path or os.path.join(tempfile.gettempdir(), "claude_pet_tray.ico")
     icons[0].save(path, format="ICO", sizes=[im.size for im in icons], append_images=icons[1:],
                   bitmap_format="bmp")
     return path
@@ -1379,6 +1403,175 @@ class PopupMenu:
         win.focus_force()
 
 
+# ======================= 连接 Claude Code(写钩子) / 开机自启: 右键菜单里的两个开关 =======================
+CLAUDE_SETTINGS = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+HOOK_EVENTS = [("UserPromptSubmit", "running"), ("PostToolUse", "running"), ("Notification", "notify"),
+               ("Stop", "done"), ("StopFailure", "failed"), ("SessionEnd", "idle")]   # 和 hooks/settings.example.json 一致
+HOOK_MARKERS = ("claude_pet_status", "claude_pet_hook")        # 命令或参数里有这些, 就是桌宠自己的钩子
+HOOK_EXE = os.path.join(APP_DIR, "claude_pet_hook.exe")        # 打包版的钩子程序(和 ClaudePet.exe 放在一起)
+RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "Claude Pet"
+STARTUP_LNK = "Claude Pet.lnk"                                 # README 里手动建的“启动”文件夹快捷方式
+
+
+def _hook_words(h):
+    args = h.get("args")
+    return [str(h.get("command", ""))] + ([str(a) for a in args] if isinstance(args, list) else [])
+
+
+def _is_pet_hook(h):
+    return isinstance(h, dict) and any(m in w for w in _hook_words(h) for m in HOOK_MARKERS)
+
+
+def read_claude_settings():
+    """读 ~/.claude/settings.json。没有这个文件返回 {}; 读不懂返回 None(那就别动它)。"""
+    try:
+        with open(CLAUDE_SETTINGS, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def hooks_connected():
+    """每个事件都有桌宠的钩子, 而且钩子指向的程序 / 脚本都还在, 才算连着(exe 挪了地方就显示没连)。"""
+    data = read_claude_settings()
+    hooks = data.get("hooks") if data else None
+    if not isinstance(hooks, dict):
+        return False
+    for ev, _ in HOOK_EVENTS:
+        groups = hooks.get(ev)
+        if not isinstance(groups, list):
+            return False
+        ours = [h for g in groups if isinstance(g, dict) and isinstance(g.get("hooks"), list)
+                for h in g["hooks"] if _is_pet_hook(h)]
+        if not ours or not all(os.path.exists(w) for h in ours for w in _hook_words(h)[:-1] if os.path.isabs(w)):
+            return False
+    return True
+
+
+def hook_command():
+    """钩子要运行的程序和前面几个参数(最后再加状态)。打包版用 claude_pet_hook.exe;
+    源码版把 hooks/claude_pet_status.py 复制到 ~/.claude/hooks/, 用 py.exe(没有就用 python.exe)运行。"""
+    if FROZEN:
+        if not os.path.exists(HOOK_EXE):
+            raise FileNotFoundError(HOOK_EXE)
+        return HOOK_EXE, []
+    dst = os.path.join(os.path.expanduser("~"), ".claude", "hooks")
+    os.makedirs(dst, exist_ok=True)
+    script = shutil.copy2(os.path.join(HERE, "hooks", "claude_pet_status.py"), dst)
+    near = os.path.join(os.path.dirname(sys.executable), "python.exe")      # pythonw.exe 旁边的 python.exe
+    py = shutil.which("py") or (near if os.path.exists(near) else None) or shutil.which("python")
+    if not py:
+        raise FileNotFoundError("py / python")
+    return os.path.abspath(py), [os.path.abspath(script)]
+
+
+def set_hooks(on):
+    """把桌宠的钩子写进(on=True)或移出 ~/.claude/settings.json。别的设置和别的钩子原样保留,
+    改之前备份成 settings.json.claude-pet.bak。成功返回 None, 失败返回出错提示的文字键。"""
+    data = read_claude_settings()
+    if data is None:
+        return "hooks_err_json"
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    for ev in list(hooks):                                   # 先拿掉所有旧的桌宠钩子, 重连时不会重复
+        groups = hooks[ev]
+        if not isinstance(groups, list):
+            continue
+        keep = []
+        for g in groups:
+            if not (isinstance(g, dict) and isinstance(g.get("hooks"), list)):
+                keep.append(g)
+                continue
+            rest = [h for h in g["hooks"] if not _is_pet_hook(h)]
+            if len(rest) == len(g["hooks"]):
+                keep.append(g)                               # 没有桌宠的钩子, 原样留着
+            elif rest:
+                keep.append({**g, "hooks": rest})
+        if keep != groups:
+            if keep:
+                hooks[ev] = keep
+            else:
+                del hooks[ev]
+    if on:
+        try:
+            cmd, pre = hook_command()
+        except Exception as e:
+            log_error(f"hook command: {e!r}")
+            return "hooks_err_hook"
+        for ev, state in HOOK_EVENTS:
+            h = {"type": "command", "command": cmd, "args": pre + [state]}
+            h.update({"timeout": 5} if ev == "SessionEnd" else {"async": True, "timeout": 10})
+            hooks[ev] = (hooks[ev] if isinstance(hooks.get(ev), list) else []) + [{"hooks": [h]}]
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    try:
+        os.makedirs(os.path.dirname(CLAUDE_SETTINGS), exist_ok=True)
+        if os.path.exists(CLAUDE_SETTINGS):
+            shutil.copy2(CLAUDE_SETTINGS, CLAUDE_SETTINGS + ".claude-pet.bak")
+        tmp = CLAUDE_SETTINGS + ".claude-pet.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, CLAUDE_SETTINGS)
+    except Exception as e:
+        log_error(f"write settings.json: {e!r}")
+        return "hooks_err_io"
+    return None
+
+
+def startup_dir():
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 7, None, 0, buf) == 0:       # 7 = CSIDL_STARTUP
+        return buf.value
+    return os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+
+
+def autostart_command():
+    if FROZEN:
+        return f'"{sys.executable}"'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")         # 源码版用 pythonw, 不弹命令行窗口
+    return f'"{pyw if os.path.exists(pyw) else sys.executable}" "{os.path.join(HERE, "desktop_pet.py")}"'
+
+
+def autostart_on():
+    """开着: “启动”文件夹里有 Claude Pet 快捷方式, 或者注册表 Run 里有她而且那个程序还在。"""
+    if os.path.exists(os.path.join(startup_dir(), STARTUP_LNK)):
+        return True
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            value = str(winreg.QueryValueEx(k, RUN_NAME)[0])
+    except OSError:
+        return False
+    m = re.match(r'\s*"([^"]+)"', value)
+    return bool(m) and os.path.exists(m.group(1))
+
+
+def set_autostart(on):
+    """打开: 在注册表 Run 里写上她(登录 Windows 时启动); 关掉: 删掉 Run 里的和“启动”文件夹里的快捷方式。"""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+        lnk = os.path.join(startup_dir(), STARTUP_LNK)
+        if not on and os.path.exists(lnk):
+            os.remove(lnk)
+        return True
+    except OSError as e:
+        log_error(f"autostart: {e!r}")
+        return False
+
+
 # ======================= 桌宠本体 =======================
 class Pet:
     def __init__(self):
@@ -2114,6 +2307,9 @@ class Pet:
             ("toggle", tr("m_wander"), lambda: self.wander, self.toggle_wander),
             ("toggle", tr("m_remind"), lambda: self.remind_on, self.toggle_remind),
             ("sep",),
+            ("toggle", tr("m_connect"), hooks_connected, self.toggle_hooks),
+            ("toggle", tr("m_autostart"), autostart_on, self.toggle_autostart),
+            ("sep",),
             *([("item", tr("m_hide"), self.hide)] if self.tray.hwnd else []),   # 没有托盘就别藏, 免得叫不回来
             ("item", tr("m_quit"), self.quit, True),
         ]
@@ -2129,6 +2325,16 @@ class Pet:
     def toggle_card(self):
         self.show_card = not self.show_card
         self.save()
+
+    def toggle_hooks(self):
+        on = not hooks_connected()
+        err = set_hooks(on)
+        self.say(tr(err) if err else tr("hooks_on" if on else "hooks_off"), 4)
+
+    def toggle_autostart(self):
+        on = not autostart_on()
+        ok = set_autostart(on)
+        self.say(tr("autostart_on" if on else "autostart_off") if ok else tr("autostart_fail"), 3)
 
     def toggle_autohide(self):
         self.autohide = not self.autohide

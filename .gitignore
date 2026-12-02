@@ -6,3 +6,8 @@ pet_error.log
 # Python cache
 __pycache__/
 *.pyc
+
+# Build output (py -m PyInstaller ClaudePet.spec) and release zips
+build/
+dist/
+release/

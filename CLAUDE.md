@@ -3,7 +3,9 @@
 - 名字：中文界面叫“克劳德”，英文界面叫 Claude（`TEXT` 里的 `pet_name`、`tray_name`）。
 - `desktop_pet.py`：桌宠本体（Tkinter + Pillow，逐像素透明窗口）。用 `pyw desktop_pet.py` 运行；开机自启的快捷方式在 Windows“启动”文件夹里，名为 `Claude Pet.lnk`。
 - `claude_art.py`：代码画的备用形象。`pet/atlas.png` + `pet/atlas.json` 存在时优先用 Codex 生成的图集（8 列 x 11 行）。
-- 状态联动：`~/.claude/settings.json` 里的钩子调用 `~/.claude/hooks/claude_pet_status.py`，写 `~/.claude/pet_status.json`（工作状态）和 `~/.claude/pet_tasks.json`（任务进度）。项目里的 `hooks/claude_pet_status.py` 是它的副本（给别人用），改钩子时两边一起改；钩子配置改了也要同步 `hooks/settings.example.json`。
+- 状态联动：`~/.claude/settings.json` 里的钩子调用 `~/.claude/hooks/claude_pet_status.py`，写 `~/.claude/pet_status.json`（工作状态）和 `~/.claude/pet_tasks.json`（任务进度）。项目里的 `hooks/claude_pet_status.py` 是它的副本（给别人用），改钩子时两边一起改；钩子配置改了也要同步 `hooks/settings.example.json` 和 `desktop_pet.py` 里的 `HOOK_EVENTS`。
+- 右键菜单的两个开关：“连接 Claude Code”（`set_hooks`）往 `~/.claude/settings.json` 里写 / 删桌宠的钩子（命令或参数里带 `claude_pet_status` / `claude_pet_hook` 的就算桌宠的），别的内容原样保留，改之前备份成 `settings.json.claude-pet.bak`；打包版指向 `claude_pet_hook.exe`，源码版把脚本复制到 `~/.claude/hooks/` 再用 py.exe 跑。“开机自启”（`set_autostart`）写注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Claude Pet`；“启动”文件夹里的 `Claude Pet.lnk` 也算开着，关掉时一起删。
+- 打包版（`FROZEN`）：图集从包里读（`ASSET_DIR`），设置、读数、错误日志放 `%APPDATA%\Claude Pet`（`DATA_DIR`）。源码版还是放仓库文件夹；用户自己用的是源码版。
 - 界面文字：都在 `desktop_pet.py` 的 `TEXT` 里（`zh` / `en` 两套，键要一一对应），代码里用 `tr("键")` 取。右键菜单“语言”切换，存在 `pet_settings.json` 的 `lang`。还没存过 `lang` 时（第一次打开）按 Windows 显示语言选（`system_lang`）：中文系统用 zh，其他都用 en。
 - 额度显示的是“还剩多少”（100% − 估算的已用量），剩 20% / 5% 时各提醒一次。
 - 任务显示（`Pet.task_visible`）：全部做完后头顶卡片的“全部完成”只亮 1 分钟（`TASK_DONE_SECS`），然后卡片和详细面板里都收起；没做完但 20 分钟没动静也收起（`TASK_IDLE_SECS`），除非 Claude 正在忙这个会话（按 `pet_status.json` 里的 `session` 判断）。面板没有任务时整块不显示，只剩额度和按钮。
@@ -26,11 +28,18 @@
 - 5 小时窗口从上个窗口重置后第一次请求所在的 10 分钟整点开始（16:16 发消息 → 16:10–21:10）。重置后没再用过，就显示 0%。请求时间取对话记录里的 `api-request` 行。
 - 加权：缓存读取按 0.04 算（`READ_WEIGHT`，不是 API 价格的 0.1），Haiku 打 0.2 折，Sonnet 打 0.6 折。按 0.1 算时，估算只有官方的一半左右。
 
+## 打包和发布（Windows 下载版）
+
+- 打包：`py -m PyInstaller ClaudePet.spec --noconfirm` → `dist/ClaudePet/`：`ClaudePet.exe`（没有命令行窗口）、`claude_pet_hook.exe`（命令行程序，和 py.exe 一样被钩子调用时不弹窗）、`_internal`，旁边还有许可文件和 README.txt（spec 最后生成）。spec 里排除了 numpy、AVIF 解码器和 ssl，整个包约 50 MB。exe 图标在打包时从图集截脸生成（`make_tray_icon`），不进仓库。
+- 版本号是 `desktop_pet.py` 的 `VERSION`，exe 的属性里也用它。发版：改 `VERSION` → 打包 → 测试 → 把 `dist/ClaudePet` 整个压成 `release/ClaudePet-v<版本>-windows.zip` → 用户在 GitHub 网页上新建 Release（标签 `v<版本>`）并上传 zip。`build/`、`dist/`、`release/` 在 `.gitignore` 里。
+- 测试打包版：钩子 exe 用临时的 `USERPROFILE` 跑，别写真的 `~/.claude`。桌宠 exe 和源码版用同一个互斥锁（只能开一只），测之前让用户的源码版正常退出（给托盘窗口发 WM_CLOSE），测完从“启动”文件夹的快捷方式打开她；测完删掉 `%APPDATA%\Claude Pet`。测开关时把 `CLAUDE_SETTINGS`、`LOG_FILE`、`RUN_KEY`、`startup_dir` 指到临时的地方，别动真的 settings.json、pet_error.log 和开机启动项。
+- Mac 版还没做：用户有 Mac 可以帮忙测试。
+
 ## 上传 GitHub
 
 - `pet_settings.json`、`usage_calibration.json`、`pet_error.log` 是个人数据，在 `.gitignore` 里，别提交，也别把里面的内容写进 README 或示例文件。
 - 给别人看的说明以英文为主：`README.md` 是英文版，`README.zh-CN.md` 是中文版，顶上互相链接，两份内容要一致。改了功能、钩子或安装方式，两份都要改。`pet/LICENSE.md`（英文在前）、示例文件里的说明、`.gitignore` 的注释也用英文。
 - 预览图用 `docs/make_preview.py` 重新生成：`py docs/make_preview.py` 出英文界面的 `docs/preview.png`（`README.md` 用），`py docs/make_preview.py zh` 出中文界面的 `docs/preview.zh-CN.png`（`README.zh-CN.md` 用）。在屏幕外开桌宠，任务和额度都是假数据。别拿真窗口截图，会带上真实的任务和额度。
 - 许可：代码用 MIT（`LICENSE`），克劳德的形象用 CC BY-NC 4.0（`pet/LICENSE.md`）。
-- 这台电脑没装独立的 Git：命令行用 GitHub Desktop 自带的 `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`（不在 PATH 上），提交、推送在 GitHub Desktop 里做。
+- 这台电脑没装独立的 Git：命令行用 GitHub Desktop 自带的 `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`（不在 PATH 上）。用户要求时可以用它提交；推送在 GitHub Desktop 里做（用户点 Push origin）。
 - 仓库是公开的 https://github.com/Al111vin/Claude-Pet 。提交署名用 Al111vin + GitHub 隐私邮箱（只设在这个仓库的 `.git/config` 里），别换成全局设置里的邮箱。
