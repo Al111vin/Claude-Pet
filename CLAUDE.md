@@ -1,7 +1,7 @@
 # Claude 桌宠
 
 - 名字：中文界面叫“克劳德”，英文界面叫 Claude（`TEXT` 里的 `pet_name`、`tray_name`）。
-- `desktop_pet.py`：桌宠本体（Tkinter + Pillow，逐像素透明窗口）。用 `pyw desktop_pet.py` 运行；开机自启的快捷方式在 Windows“启动”文件夹里，名为 `Claude Pet.lnk`。
+- `desktop_pet.py`：桌宠本体（Tkinter + Pillow，逐像素透明窗口）。用 `pyw desktop_pet.py` 运行；开机自启的快捷方式在 Windows“启动”文件夹里，名为 `Claude Pet.lnk`。Windows 和 Mac 共用这一个文件（`WINDOWS` / `MACOS` 分开的地方），Mac 的底层在 `pet_macos.py`（见下面“Mac 版”）。
 - `claude_art.py`：代码画的备用形象。`pet/atlas.png` + `pet/atlas.json` 存在时优先用 Codex 生成的图集（8 列 x 11 行）。
 - 状态联动：`~/.claude/settings.json` 里的钩子调用 `~/.claude/hooks/claude_pet_status.py`，写 `~/.claude/pet_status.json`（工作状态）和 `~/.claude/pet_tasks.json`（任务进度）。项目里的 `hooks/claude_pet_status.py` 是它的副本（给别人用），改钩子时两边一起改；钩子配置改了也要同步 `hooks/settings.example.json` 和 `desktop_pet.py` 里的 `HOOK_EVENTS`。
 - 右键菜单的两个开关：“连接 Claude Code”（`set_hooks`）往 `~/.claude/settings.json` 里写 / 删桌宠的钩子（命令或参数里带 `claude_pet_status` / `claude_pet_hook` 的就算桌宠的），别的内容原样保留，改之前备份成 `settings.json.claude-pet.bak`；打包版指向 `claude_pet_hook.exe`，源码版把脚本复制到 `~/.claude/hooks/` 再用 py.exe 跑。“开机自启”（`set_autostart`）写注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Claude Pet`；“启动”文件夹里的 `Claude Pet.lnk` 也算开着，关掉时一起删。
@@ -28,12 +28,20 @@
 - 5 小时窗口从上个窗口重置后第一次请求所在的 10 分钟整点开始（16:16 发消息 → 16:10–21:10）。重置后没再用过，就显示 0%。请求时间取对话记录里的 `api-request` 行。
 - 加权：缓存读取按 0.04 算（`READ_WEIGHT`，不是 API 价格的 0.1），Haiku 打 0.2 折，Sonnet 打 0.6 折。按 0.1 算时，估算只有官方的一半左右。
 
-## 打包和发布（Windows 下载版）
+## 打包和发布（Windows 下载版；Mac 版见下面）
 
 - 打包：`py -m PyInstaller ClaudePet.spec --noconfirm` → `dist/ClaudePet/`：`ClaudePet.exe`（没有命令行窗口）、`claude_pet_hook.exe`（命令行程序，和 py.exe 一样被钩子调用时不弹窗）、`_internal`，旁边还有许可文件和 README.txt（spec 最后生成）。spec 里排除了 numpy、AVIF 解码器和 ssl，整个包约 50 MB。exe 图标在打包时从图集截脸生成（`make_tray_icon`），不进仓库。
 - 版本号是 `desktop_pet.py` 的 `VERSION`，exe 的属性里也用它。发版：改 `VERSION` → 打包 → 测试 → 把 `dist/ClaudePet` 整个压成 `release/ClaudePet-v<版本>-windows.zip` → 用户在 GitHub 网页上新建 Release（标签 `v<版本>`）并上传 zip。`build/`、`dist/`、`release/` 在 `.gitignore` 里。
 - 测试打包版：钩子 exe 用临时的 `USERPROFILE` 跑，别写真的 `~/.claude`。桌宠 exe 和源码版用同一个互斥锁（只能开一只），测之前让用户的源码版正常退出（给托盘窗口发 WM_CLOSE），测完从“启动”文件夹的快捷方式打开她；测完删掉 `%APPDATA%\Claude Pet`。测开关时把 `CLAUDE_SETTINGS`、`LOG_FILE`、`RUN_KEY`、`startup_dir` 指到临时的地方，别动真的 settings.json、pet_error.log 和开机启动项。
-- Mac 版还没做：用户有 Mac 可以帮忙测试。
+
+## Mac 版
+
+- `pet_macos.py` 用 ctypes 直接调 Objective-C（不装 PyObjC），只在 Mac 上导入，导入失败时退回 Tk 自己的透明窗口（`MAC_IMPORT_ERROR` 记进错误日志）：`screen_info`（主屏幕去掉菜单栏和程序坞的范围，单位是点，和 Retina 倍数）、`LayerSurface`（在 Tk 窗口上叠一层 CALayer，按真实像素显示整帧，Retina 上也清楚）、`MenuBarIcon`（菜单栏图标，用法和 Windows 的 `TrayIcon` 一样）。
+- 坐标：桌宠内部都按屏幕像素算；`Pet.ps` = 一个 Tk 坐标单位是几个像素（Windows 1，Mac Retina 2）。和 Tk 打交道时换算：窗口位置 / 大小除以 `ps`（`move_window`、`layout`），鼠标位置和事件坐标乘以 `ps`（`pointer`、`on_press` 等）；右键菜单本身按 Tk 坐标画。Mac 上 `k = ps`。排查用的环境变量：`CLAUDE_PET_PIXEL_SCALE=2`（按两倍画）、`CLAUDE_PET_NO_LAYER=1`（不用 CALayer）。
+- Mac 上的不同：右键是 Tk 的 2 号键，也认 Control + 单击；只开一只靠锁住 `~/Library/Caches/claude-pet.lock`（里面是 pid，第二只给它发 SIGUSR1 叫她出来）；SIGTERM、注销 = 正常退出；“开机自启”叫“登录时打开”，写 `~/Library/LaunchAgents/io.github.al111vin.claudepet.plist`；打包版的数据放 `~/Library/Application Support/Claude Pet`，钩子程序是 `Claude Pet.app/Contents/MacOS/claude_pet_hook`；有菜单栏图标时不在程序坞里显示。下载版没签名，还在“下载”里运行时（App Translocation）两个开关先提示挪进“应用程序”（`app_needs_move`）。
+- 打包在 GitHub Actions 上做（`.github/workflows/macos.yml`，macos-15 和 macos-26 两台，Apple 芯片）：同一个 `ClaudePet.spec` 在 Mac 上出 `dist/Claude Pet.app`。每次推送都跑 `.github/scripts/macos_check.py`：pyflakes、源码版（1 倍 / 2 倍 / 不用 CALayer 各开一只真的桌宠：截图对比画面是不是正的、透明的地方透不透，右键菜单、拖动、滚轮、菜单栏图标、再开一次、SIGTERM），打包版（包结构、签名、钩子程序、启动 / 第二只 / 退出）。都用临时 HOME。
+- 看结果：任务日志要登录，但注释（annotation）匿名能读：`GET https://api.github.com/repos/Al111vin/Claude-Pet/actions/runs` → `.../runs/<id>/jobs` → `.../check-runs/<job id>/annotations`。每一步有一条 `summary <检查名>` 列出 PASS / FAIL；截图是 `img <检查名> <图名> i/n` 几条 notice 拼起来的 base64 JPEG。测试版的 .app 在这次运行的 artifact `ClaudePet-macos-15`（要登录下载，压缩包里还有一层 zip）。
+- 发布：GitHub 上发布 Release 时，工作流把 macos-15 打的 `ClaudePet-v<版本>-macos.zip` 自动加到 Release 里（检查都过了才加）。用户自己的 Mac 用来测试，Intel Mac 还没打包。
 
 ## 上传 GitHub
 

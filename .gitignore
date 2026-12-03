@@ -11,3 +11,6 @@ __pycache__/
 build/
 dist/
 release/
+
+# Screenshots and reports from the macOS check (.github/scripts/macos_check.py)
+check-output/

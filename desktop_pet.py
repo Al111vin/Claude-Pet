@@ -1,11 +1,11 @@
 """Claude 桌宠「克劳德」(英文界面叫 Claude) —— 住在桌面上的 Claude
 
-运行:  pyw desktop_pet.py            (需要 Python 3 和 Pillow)
+运行:  pyw desktop_pet.py            (需要 Python 3 和 Pillow; Mac 上是 python3 desktop_pet.py, 底层见 pet_macos.py)
 操作:  单击 = 挥手打招呼      双击 = 跳一跳        拖动 = 拎起来(松手会掉下去)
       滚轮 = 调大小          右键 = 菜单          鼠标靠近时她会看着你
 界面:  详细面板、头顶卡片和工具条平时收着, 鼠标放到她身上才出来(右键菜单“自动隐藏界面”可以关掉)。
 隐藏:  右键菜单“隐藏到托盘”后只留右下角的托盘图标: 单击图标 = 显示/隐藏, 右键图标 = 小菜单;
-      再打开一次程序也会让她出来。
+      再打开一次程序也会让她出来。Mac 上是菜单栏右上角的图标, 点开是同样的小菜单。
 形象:  默认用 claude_art.py 里用代码画的 Q 版形象;
       也可以把 Codex 格式的宠物图集(8 列 x 11 行)存成 pet/atlas.png 来替换。
 联动:  Claude Code 的钩子会写 ~/.claude/pet_status.json(工作状态) 和 pet_tasks.json(任务进度),
@@ -14,14 +14,16 @@
 """
 import bisect
 import ctypes
-import ctypes.wintypes as wt
+import glob
 import json
 import math
 import os
+import plistlib
 import queue
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,19 +39,33 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 import claude_art as art
 
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)
-except Exception:
-    pass
+WINDOWS, MACOS = sys.platform == "win32", sys.platform == "darwin"
+if WINDOWS:
+    import ctypes.wintypes as wt
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+pet_macos, MAC_IMPORT_ERROR = None, None
+if MACOS:
+    try:
+        import pet_macos            # Mac 的透明窗口、菜单栏图标(用 ctypes 调系统接口)
+    except Exception as _e:         # 万一加载不了: 退回 Tk 自己的透明窗口, 没有菜单栏图标
+        MAC_IMPORT_ERROR = repr(_e)
 
 VERSION = "1.0.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
-FROZEN = bool(getattr(sys, "frozen", False))            # 打包成 exe 运行(见 ClaudePet.spec)
-APP_DIR = os.path.dirname(sys.executable) if FROZEN else HERE           # exe 所在文件夹 / 源码文件夹
+FROZEN = bool(getattr(sys, "frozen", False))            # 打包运行(见 ClaudePet.spec)
+APP_DIR = os.path.dirname(sys.executable) if FROZEN else HERE           # exe 所在文件夹 / Mac 是 .app/Contents/MacOS
 ASSET_DIR = getattr(sys, "_MEIPASS", HERE)                              # 图集这些素材: 打包版在包里
-# 设置、读数、错误日志: 源码版放在仓库文件夹里; 打包版放 %APPDATA%\Claude Pet (exe 可能在只读或会被删的地方)
-DATA_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Claude Pet") if FROZEN else HERE
+BUNDLE_ID = "io.github.al111vin.claudepet"                              # Mac 的程序标识, 也是登录启动项的名字
+APP_BUNDLE = os.path.normpath(os.path.join(APP_DIR, "..", "..")) if (FROZEN and MACOS) else None   # Claude Pet.app
+# 设置、读数、错误日志: 源码版放在仓库文件夹里; 打包版放 %APPDATA%\Claude Pet,
+# Mac 是 ~/Library/Application Support/Claude Pet (程序本身可能在只读或会被删的地方)
+DATA_DIR = HERE
 if FROZEN:
+    DATA_DIR = (os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Claude Pet") if MACOS
+                else os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Claude Pet"))
     os.makedirs(DATA_DIR, exist_ok=True)
 TICK_MS = 40
 CHAR_HEIGHT = 220                      # “中”号时人物高度(像素, 100% 屏幕缩放下)
@@ -60,6 +76,7 @@ ATLAS_FILE = os.path.join(ASSET_DIR, "pet", "atlas.png")
 STATUS_FILE = os.path.join(os.path.expanduser("~"), ".claude", "pet_status.json")
 TASK_FILE = os.path.join(os.path.expanduser("~"), ".claude", "pet_tasks.json")
 CLAUDE_APP_ID = "Claude_pzs8sxrjxfjjc!Claude"            # 桌面版 Claude 的应用编号(用来唤到前台)
+MAC_CLAUDE_BUNDLE = "com.anthropic.claudefordesktop"     # Mac 上桌面版 Claude 的 bundle id
 USAGE_URL = "https://claude.ai/settings/usage"
 TASK_FRESH_SECS = 3 * 3600                               # Claude 一直在忙的任务, 最多也只显示到 3 小时没更新
 TASK_DONE_SECS = 60                                      # 全部做完后“全部完成”只亮 1 分钟, 然后卡片和面板里都收起
@@ -82,6 +99,8 @@ C_ACCENT, C_ACCENT_DARK, C_OFF = "#D97757", "#B85C3C", "#D6D1C4"
 FONT = ("Microsoft YaHei UI", 10)
 FONT_BOLD = ("Microsoft YaHei UI", 10, "bold")
 FONT_SMALL = ("Microsoft YaHei UI", 8)
+if MACOS:                              # Mac 上 Tk 的字号按点算(1 点 ≈ Windows 100% 缩放下 1 像素), 系统菜单用 13 点
+    FONT, FONT_BOLD, FONT_SMALL = ("PingFang SC", 13), ("PingFang SC", 13, "bold"), ("PingFang SC", 11)
 
 # ======================= 界面文字(中文 / English, 右键菜单里切换) =======================
 LANGS = [("zh", "中文"), ("en", "English")]
@@ -126,6 +145,7 @@ TEXT = {
         "hooks_err_json": "settings.json 格式不对，我没敢动它", "hooks_err_hook": "找不到钩子程序…",
         "hooks_err_io": "写不进 settings.json…",
         "autostart_on": "好哒，开机我就来陪你~", "autostart_off": "开机就不自己出来啦", "autostart_fail": "开机自启没设置成…",
+        "move_first": "先把我拖进“应用程序”文件夹，再打开这个开关吧~",
     },
     "en": {
         "pet_name": "Claude",
@@ -177,8 +197,13 @@ TEXT = {
         "hooks_err_hook": "Can't find the hook program…", "hooks_err_io": "Couldn't write settings.json…",
         "autostart_on": "Okay, I'll start with Windows~", "autostart_off": "I won't start with Windows anymore",
         "autostart_fail": "Couldn't change the startup setting…",
+        "move_first": "Move me to the Applications folder first, then turn this on~",
     },
 }
+if MACOS:       # Mac 上的叫法: 开机自启 → 登录时打开, 托盘 → 菜单栏
+    TEXT["zh"].update({"m_autostart": "登录时打开", "m_hide": "隐藏到菜单栏"})
+    TEXT["en"].update({"m_autostart": "Open at Login", "autostart_on": "Okay, I'll open when you log in~",
+                       "autostart_off": "I won't open at login anymore", "m_hide": "Hide to menu bar"})
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
@@ -194,7 +219,13 @@ def set_lang(code):
 
 
 def system_lang():
-    """还没存过语言(第一次打开)时用: Windows 显示语言是中文(简体、繁体都算)就用中文, 其他都用英文。"""
+    """还没存过语言(第一次打开)时用: Windows 显示语言是中文(简体、繁体都算)就用中文, 其他都用英文。
+    Mac 看系统的首选语言(“语言与地区”里排第一的)。"""
+    if MACOS:
+        try:
+            return "zh" if pet_macos and pet_macos.preferred_language().lower().startswith("zh") else "en"
+        except Exception:
+            return "en"
     try:
         langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
     except Exception:
@@ -241,6 +272,20 @@ def log_error(msg):
         pass
 
 
+if pet_macos:
+    pet_macos.LOG = lambda msg: log_error(msg)       # 菜单栏回调里出的错(按名字找, 测试里改了 log_error 也跟着走)
+
+
+def open_target(*args):
+    """打开链接 / 程序。Windows 用 startfile; Mac 用 open 命令(参数照传, 比如 "-b", bundle id), 打不开就报错。"""
+    if WINDOWS:
+        os.startfile(args[0])
+        return
+    r = subprocess.run(["open" if MACOS else "xdg-open", *args], capture_output=True, text=True, timeout=10)
+    if r.returncode:
+        raise OSError(f"exit {r.returncode}: {(r.stderr or '').strip()[:200]}")
+
+
 def greeting():
     h = datetime.now().hour
     if 5 <= h < 11:
@@ -270,21 +315,20 @@ def save_settings(d):
         pass
 
 
-# ======================= Windows 底层: 逐像素透明窗口 =======================
-user32 = ctypes.windll.user32
-gdi32 = ctypes.windll.gdi32
+# ======================= Windows 底层: 逐像素透明窗口(Mac 的在 pet_macos.py) =======================
+if WINDOWS:
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
 
+    class BLENDFUNCTION(ctypes.Structure):
+        _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                    ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
 
-class BLENDFUNCTION(ctypes.Structure):
-    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
-                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
-
-
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
-                ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
-                ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
-                ("biClrImportant", wt.DWORD)]
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                    ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
+                    ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                    ("biClrImportant", wt.DWORD)]
 
 
 def _setup_prototypes():
@@ -373,6 +417,14 @@ def round_corners(win):
 
 
 def work_area(root):
+    """能站的屏幕范围(去掉任务栏; Mac 去掉菜单栏和程序坞): (左, 上, 右, 下), Windows 是像素, Mac 是点。"""
+    if MACOS:
+        info = None
+        try:
+            info = pet_macos.screen_info() if pet_macos else None
+        except Exception as e:
+            log_error(f"screen info: {e!r}")
+        return info[0] if info else (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
     try:
         r = wt.RECT()
         ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(r), 0)
@@ -386,28 +438,26 @@ WM_APP = 0x8000
 WM_TRAY, WM_TRAY_SHOW, WM_TRAY_TIP, WM_TRAY_STOP = WM_APP + 1, WM_APP + 2, WM_APP + 3, WM_APP + 4
 TRAY_CLASS = "ClaudeDesktopPetTray"          # 再打开一次程序时, 新进程靠这个窗口类名找到正在跑的她
 LRESULT = ctypes.c_ssize_t
-WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
-shell32 = ctypes.windll.shell32
-kernel32 = ctypes.windll.kernel32
+if WINDOWS:
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
 
+    class WNDCLASSEXW(ctypes.Structure):
+        _fields_ = [("cbSize", wt.UINT), ("style", wt.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
+                    ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
+                    ("lpszClassName", wt.LPCWSTR), ("hIconSm", wt.HICON)]
 
-class WNDCLASSEXW(ctypes.Structure):
-    _fields_ = [("cbSize", wt.UINT), ("style", wt.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
-                ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
-                ("lpszClassName", wt.LPCWSTR), ("hIconSm", wt.HICON)]
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD), ("Data4", ctypes.c_ubyte * 8)]
 
-
-class GUID(ctypes.Structure):
-    _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD), ("Data4", ctypes.c_ubyte * 8)]
-
-
-class NOTIFYICONDATAW(ctypes.Structure):
-    _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT), ("uFlags", wt.UINT),
-                ("uCallbackMessage", wt.UINT), ("hIcon", wt.HICON), ("szTip", wt.WCHAR * 128),
-                ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", wt.WCHAR * 256),
-                ("uVersion", wt.UINT), ("szInfoTitle", wt.WCHAR * 64), ("dwInfoFlags", wt.DWORD),
-                ("guidItem", GUID), ("hBalloonIcon", wt.HICON)]
+    class NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT), ("uFlags", wt.UINT),
+                    ("uCallbackMessage", wt.UINT), ("hIcon", wt.HICON), ("szTip", wt.WCHAR * 128),
+                    ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", wt.WCHAR * 256),
+                    ("uVersion", wt.UINT), ("szInfoTitle", wt.WCHAR * 64), ("dwInfoFlags", wt.DWORD),
+                    ("guidItem", GUID), ("hBalloonIcon", wt.HICON)]
 
 
 def _tray_prototypes():
@@ -447,10 +497,13 @@ def _tray_prototypes():
         fn.restype, fn.argtypes = res, args
 
 
-def make_tray_icon(provider, path=None, sizes=(64, 48, 40, 32, 24, 20, 16)):
+def make_tray_icon(provider, path=None, sizes=None):
     """托盘图标: 从 idle 第一帧截出她的脸, 裁成圆形, 存成多尺寸 .ico(默认放在临时文件夹)。返回路径。
-    打包时也用它做 exe 的图标(见 ClaudePet.spec, 尺寸到 256)。"""
-    img = provider.frame("idle", 0, None, False, False, max(480, max(sizes) * 4))
+    Mac 的菜单栏图标存成 36 像素的 .png(显示成 18 点, Retina 两倍)。
+    打包时也用它做程序图标(见 ClaudePet.spec: .ico 尺寸到 256; Mac 的 .icns 是 1024, 四周留白)。"""
+    ext = os.path.splitext(path)[1].lower() if path else (".png" if MACOS else ".ico")
+    sizes = sizes or {".png": (36,), ".icns": (1024,)}.get(ext, (64, 48, 40, 32, 24, 20, 16))
+    img = provider.frame("idle", 0, None, False, False, max(480, min(max(sizes), 256) * 4))
     a = img.getchannel("A")
     x0, y0, x1, y1 = a.getbbox() or (0, 0, img.width, img.height)
     h = y1 - y0
@@ -468,9 +521,18 @@ def make_tray_icon(provider, path=None, sizes=(64, 48, 40, 32, 24, 20, 16)):
         ImageDraw.Draw(mask).ellipse((0, 0, s * 4 - 1, s * 4 - 1), fill=255)
         ic.putalpha(Image.composite(ic.getchannel("A"), Image.new("L", (s, s), 0), mask.resize((s, s), Image.LANCZOS)))
         icons.append(ic)
-    path = path or os.path.join(tempfile.gettempdir(), "claude_pet_tray.ico")
-    icons[0].save(path, format="ICO", sizes=[im.size for im in icons], append_images=icons[1:],
-                  bitmap_format="bmp")
+    path = path or os.path.join(tempfile.gettempdir(), "claude_pet_tray" + ext)
+    if ext == ".ico":
+        icons[0].save(path, format="ICO", sizes=[im.size for im in icons], append_images=icons[1:],
+                      bitmap_format="bmp")
+    elif ext == ".icns":                           # Mac 程序图标: 圆脸四周留白, 和别的程序图标一样大
+        s = icons[0].width
+        pad = round(s * 0.1)
+        big = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        big.alpha_composite(_smooth(icons[0], (s - 2 * pad, s - 2 * pad)), (pad, pad))
+        big.save(path, format="ICNS")
+    else:
+        icons[0].save(path, format="PNG")
     return path
 
 
@@ -615,15 +677,39 @@ class TrayIcon:
             self.thread.join(2)
 
 
+LOCK_FILE = os.path.join(os.path.expanduser("~"), "Library", "Caches", "claude-pet.lock")   # Mac: 只开一只(见 already_running)
+
+
 def show_running_pet():
-    """已经开着一只了(也许藏在托盘里): 叫她出来。"""
+    """已经开着一只了(也许藏在托盘里): 叫她出来。Mac 上给锁文件里记的那个进程发 SIGUSR1。"""
     try:
+        if MACOS:
+            with open(LOCK_FILE, encoding="utf-8") as f:
+                os.kill(int(f.read().strip()), signal.SIGUSR1)
+            return
         _tray_prototypes()
         hwnd = user32.FindWindowW(TRAY_CLASS, None)
         if hwnd:
             user32.PostMessageW(hwnd, WM_TRAY_SHOW, 0, 0)
     except Exception:
         pass
+
+
+class NoTray:
+    """没有托盘 / 菜单栏图标时的替身(Mac 上建不了图标时用): 没有图标, 右键菜单里也就不放“隐藏”。"""
+
+    def __init__(self, *a, **k):
+        self.hwnd, self.events = None, queue.SimpleQueue()
+
+    def set_tip(self, text):
+        pass
+
+    def stop(self):
+        pass
+
+
+if MACOS:
+    TrayIcon = pet_macos.MenuBarIcon if pet_macos else NoTray       # 菜单栏右上角的图标, 用法和托盘图标一样
 
 
 # ======================= 形象来源 =======================
@@ -744,16 +830,70 @@ def load_provider():
 _FONTS = {}
 
 
+def _default_font(px):
+    try:
+        return ImageFont.load_default(px)              # Pillow 10.1 起能指定大小
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def mac_font_file(bold):
+    """Mac 上找中英文都有的字体: 苹方(新系统放在 AssetsV2 下面) → 冬青黑体 → 华文黑体 → Arial Unicode。
+    .ttc 里有好几种字重, 按名字挑。返回 (路径, 编号), 找不到返回 None。"""
+    key = ("mac", bold)
+    if key not in _FONTS:
+        pingfang = ["/System/Library/Fonts/PingFang.ttc"] + sorted(
+            glob.glob("/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*/AssetData/PingFang.ttc"))
+        weights = ["Semibold", "Medium", "Bold"] if bold else ["Regular"]
+        cands = [(p, [("PingFang SC", w) for w in weights]) for p in pingfang]
+        cands += [("/System/Library/Fonts/Hiragino Sans GB.ttc", [("Hiragino Sans GB", "W6" if bold else "W3")]),
+                  ("/System/Library/Fonts/STHeiti Medium.ttc" if bold else "/System/Library/Fonts/STHeiti Light.ttc", None),
+                  ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", None),
+                  ("/Library/Fonts/Arial Unicode.ttf", None)]
+        found = None
+        for path, wanted in cands:
+            if not os.path.exists(path):
+                continue
+            if wanted is None:
+                found = (path, 0)
+                break
+            faces = []
+            for i in range(64):
+                try:
+                    faces.append(ImageFont.truetype(path, 12, index=i).getname())
+                except (OSError, ValueError):
+                    break
+            hit = next((faces.index(w) for w in wanted if w in faces), None)
+            if hit is not None:
+                found = (path, hit)
+                break
+        _FONTS[key] = found
+    return _FONTS[key]
+
+
+def _mac_font(px, bold):
+    ff = mac_font_file(bold) or (mac_font_file(False) if bold else None)
+    if ff:
+        try:
+            return ImageFont.truetype(ff[0], px, index=ff[1])
+        except OSError:
+            pass
+    return None
+
+
 def get_font(px):
     if px not in _FONTS:
         f = None
-        for name in ("msyh.ttc", "msyhl.ttc", "simhei.ttf", "arial.ttf"):
-            try:
-                f = ImageFont.truetype(name, px)
-                break
-            except OSError:
-                continue
-        _FONTS[px] = f or ImageFont.load_default()
+        if MACOS:
+            f = _mac_font(px, False)
+        else:
+            for name in ("msyh.ttc", "msyhl.ttc", "simhei.ttf", "arial.ttf"):
+                try:
+                    f = ImageFont.truetype(name, px)
+                    break
+                except OSError:
+                    continue
+        _FONTS[px] = f or _default_font(px)
     return _FONTS[px]
 
 
@@ -821,12 +961,15 @@ def get_bold(px):
     key = ("bold", px)
     if key not in _FONTS:
         f = None
-        for name in ("msyhbd.ttc", "msyh.ttc", "arialbd.ttf"):
-            try:
-                f = ImageFont.truetype(name, px)
-                break
-            except OSError:
-                continue
+        if MACOS:
+            f = _mac_font(px, True)
+        else:
+            for name in ("msyhbd.ttc", "msyh.ttc", "arialbd.ttf"):
+                try:
+                    f = ImageFont.truetype(name, px)
+                    break
+                except OSError:
+                    continue
         _FONTS[key] = f or get_font(px)
     return _FONTS[key]
 
@@ -1255,7 +1398,22 @@ class PopupMenu:
         self.pet = pet
         self.win = None
         self.pos = (0, 0)
+        self.size = (0, 0)
         self.leave_job = None
+        self.away_since = None
+
+    def poll(self, now):
+        """Mac: 每帧看鼠标在不在菜单上, 离开 1.6 秒后收起(程序不在前台时收不到进出事件, 不能只靠 <Leave>)。"""
+        if self.win is None:
+            return
+        mx, my = self.pet.root.winfo_pointerxy()
+        x0, y0 = self.pos
+        if x0 <= mx <= x0 + self.size[0] and y0 <= my <= y0 + self.size[1]:
+            self.away_since = None
+        elif self.away_since is None:
+            self.away_since = now
+        elif now - self.away_since > 1.6:
+            self.close()
 
     def close(self, only=None):
         if only is not None and only is not self.win:
@@ -1304,8 +1462,10 @@ class PopupMenu:
         c.tag_bind(tag, "<Leave>", lambda e: c.itemconfig(item, fill=normal))
 
     def show(self, x, y, keep_pos=False):
+        """x, y 是窗口坐标(Mac 上是点, 不是 Retina 像素), 菜单本身也按窗口坐标画。"""
         self.close()
-        p, k = self.pet, self.pet.k
+        p = self.pet
+        k = p.k / p.ps
 
         def u(v):
             return int(round(v * k))
@@ -1319,20 +1479,28 @@ class PopupMenu:
         small = tkfont.Font(root=p.root, font=FONT_SMALL)
 
         H = pad * 2 + hh + sh + foot + sum(row_h(r) for r in rows)
+        left, top, right, bottom = (v / p.ps for v in (p.left, p.top, p.right, p.bottom))
         win = tk.Toplevel(p.root)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.config(bg=C_BG)
-        c = tk.Canvas(win, width=W, height=H, bg=C_BG, highlightthickness=0)
+        bg = C_BG
+        if MACOS:                                   # Mac: 窗口透明, 自己画圆角卡片
+            win.attributes("-transparent", True)
+            bg = "systemTransparent"
+        win.config(bg=bg)
+        c = tk.Canvas(win, width=W, height=H, bg=bg, highlightthickness=0)
         c.pack()
         if not keep_pos:
-            x = min(max(x, p.left), p.right - W)
-            if y + H > p.bottom:
+            x = min(max(x, left), right - W)
+            if y + H > bottom:
                 y -= H
-            self.pos = (x, max(y, p.top))
+            self.pos = (x, max(y, top))
+        self.size, self.away_since = (W, H), None
         win.geometry(f"{W}x{H}+{int(self.pos[0])}+{int(self.pos[1])}")
         win.update_idletasks()
-        if not round_corners(win):
+        if MACOS:
+            self._rr(c, 1, 1, W - 1, H - 1, u(12), fill=C_BG, outline=C_LINE)
+        elif not round_corners(win):
             c.create_rectangle(0, 0, W - 1, H - 1, outline=C_LINE)
 
         mid = pad + hh / 2
@@ -1399,7 +1567,8 @@ class PopupMenu:
         c.bind("<Enter>", lambda e: self._cancel_leave())
         c.bind("<Leave>", lambda e: self._schedule_leave())
         win.bind("<Escape>", lambda e: self.close())
-        win.bind("<FocusOut>", lambda e, w=win: p.root.after(80, lambda: self._focus_check(w)))
+        if not MACOS:            # Mac 上无边框窗口拿不稳焦点, 失焦就关会一打开就关; 改由 poll 看鼠标位置
+            win.bind("<FocusOut>", lambda e, w=win: p.root.after(80, lambda: self._focus_check(w)))
         win.focus_force()
 
 
@@ -1408,9 +1577,17 @@ CLAUDE_SETTINGS = os.path.join(os.path.expanduser("~"), ".claude", "settings.jso
 HOOK_EVENTS = [("UserPromptSubmit", "running"), ("PostToolUse", "running"), ("Notification", "notify"),
                ("Stop", "done"), ("StopFailure", "failed"), ("SessionEnd", "idle")]   # 和 hooks/settings.example.json 一致
 HOOK_MARKERS = ("claude_pet_status", "claude_pet_hook")        # 命令或参数里有这些, 就是桌宠自己的钩子
-HOOK_EXE = os.path.join(APP_DIR, "claude_pet_hook.exe")        # 打包版的钩子程序(和 ClaudePet.exe 放在一起)
+# 打包版的钩子程序: Windows 和 ClaudePet.exe 放在一起; Mac 在 Claude Pet.app/Contents/MacOS 里
+HOOK_EXE = os.path.join(APP_DIR, "claude_pet_hook.exe" if WINDOWS else "claude_pet_hook")
 RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "Claude Pet"
 STARTUP_LNK = "Claude Pet.lnk"                                 # README 里手动建的“启动”文件夹快捷方式
+LAUNCH_AGENT = BUNDLE_ID + ".plist"                            # Mac: ~/Library/LaunchAgents 里的登录启动项
+
+
+def app_needs_move():
+    """Mac 下载版还没挪出“下载”文件夹时, 系统会把它放到一个临时的只读位置运行(App Translocation):
+    这时写进钩子和登录项的路径下次就失效了, 先请用户把她拖进“应用程序”。"""
+    return MACOS and FROZEN and "/AppTranslocation/" in APP_DIR
 
 
 def _hook_words(h):
@@ -1452,8 +1629,9 @@ def hooks_connected():
 
 
 def hook_command():
-    """钩子要运行的程序和前面几个参数(最后再加状态)。打包版用 claude_pet_hook.exe;
-    源码版把 hooks/claude_pet_status.py 复制到 ~/.claude/hooks/, 用 py.exe(没有就用 python.exe)运行。"""
+    """钩子要运行的程序和前面几个参数(最后再加状态)。打包版用 claude_pet_hook(.exe);
+    源码版把 hooks/claude_pet_status.py 复制到 ~/.claude/hooks/, 用 py.exe(没有就用 python.exe)运行;
+    Mac 源码版用正在跑桌宠的这个 Python。"""
     if FROZEN:
         if not os.path.exists(HOOK_EXE):
             raise FileNotFoundError(HOOK_EXE)
@@ -1461,6 +1639,8 @@ def hook_command():
     dst = os.path.join(os.path.expanduser("~"), ".claude", "hooks")
     os.makedirs(dst, exist_ok=True)
     script = shutil.copy2(os.path.join(HERE, "hooks", "claude_pet_status.py"), dst)
+    if not WINDOWS:
+        return os.path.abspath(sys.executable), [os.path.abspath(script)]
     near = os.path.join(os.path.dirname(sys.executable), "python.exe")      # pythonw.exe 旁边的 python.exe
     py = shutil.which("py") or (near if os.path.exists(near) else None) or shutil.which("python")
     if not py:
@@ -1524,6 +1704,9 @@ def set_hooks(on):
 
 
 def startup_dir():
+    """Windows 的“启动”文件夹; Mac 是 ~/Library/LaunchAgents(登录时由 launchd 打开里面的程序)。"""
+    if MACOS:
+        return os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
     buf = ctypes.create_unicode_buffer(260)
     if ctypes.windll.shell32.SHGetFolderPathW(None, 7, None, 0, buf) == 0:       # 7 = CSIDL_STARTUP
         return buf.value
@@ -1531,6 +1714,9 @@ def startup_dir():
 
 
 def autostart_command():
+    if MACOS:       # Mac 返回参数列表: 下载版用 open 打开 .app(和双击一样), 源码版用这个 Python 跑 desktop_pet.py
+        return ["/usr/bin/open", APP_BUNDLE] if FROZEN else [os.path.abspath(sys.executable),
+                                                             os.path.join(HERE, "desktop_pet.py")]
     if FROZEN:
         return f'"{sys.executable}"'
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")         # 源码版用 pythonw, 不弹命令行窗口
@@ -1538,7 +1724,15 @@ def autostart_command():
 
 
 def autostart_on():
-    """开着: “启动”文件夹里有 Claude Pet 快捷方式, 或者注册表 Run 里有她而且那个程序还在。"""
+    """开着: “启动”文件夹里有 Claude Pet 快捷方式, 或者注册表 Run 里有她而且那个程序还在。
+    Mac: LaunchAgents 里有她的登录启动项, 而且里面写的程序都还在。"""
+    if MACOS:
+        try:
+            with open(os.path.join(startup_dir(), LAUNCH_AGENT), "rb") as f:
+                args = plistlib.load(f).get("ProgramArguments") or []
+        except Exception:
+            return False
+        return bool(args) and all(os.path.exists(a) for a in args if os.path.isabs(a))
     if os.path.exists(os.path.join(startup_dir(), STARTUP_LNK)):
         return True
     import winreg
@@ -1552,7 +1746,26 @@ def autostart_on():
 
 
 def set_autostart(on):
-    """打开: 在注册表 Run 里写上她(登录 Windows 时启动); 关掉: 删掉 Run 里的和“启动”文件夹里的快捷方式。"""
+    """打开: 在注册表 Run 里写上她(登录 Windows 时启动); 关掉: 删掉 Run 里的和“启动”文件夹里的快捷方式。
+    Mac: 在 ~/Library/LaunchAgents 里写 / 删登录启动项(不用马上加载, 下次登录时生效)。"""
+    if MACOS:
+        path = os.path.join(startup_dir(), LAUNCH_AGENT)
+        try:
+            if on:
+                os.makedirs(startup_dir(), exist_ok=True)
+                job = {"Label": BUNDLE_ID, "ProgramArguments": autostart_command(), "RunAtLoad": True,
+                       "ProcessType": "Interactive", "LimitLoadToSessionType": "Aqua"}
+                if FROZEN:
+                    job["AssociatedBundleIdentifiers"] = [BUNDLE_ID]   # 系统设置的“登录项”里显示成她的名字和图标
+                with open(path + ".tmp", "wb") as f:
+                    plistlib.dump(job, f)
+                os.replace(path + ".tmp", path)
+            elif os.path.exists(path):
+                os.remove(path)
+            return True
+        except OSError as e:
+            log_error(f"autostart: {e!r}")
+            return False
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
@@ -1576,10 +1789,22 @@ def set_autostart(on):
 class Pet:
     def __init__(self):
         self.root = root = tk.Tk()
+        root.title("Claude Pet")                             # Mac 上靠这个名字找到窗口(见 pet_macos)
         root.overrideredirect(True)
         root.attributes("-topmost", True)
+        if MACOS:
+            root.attributes("-transparent", True)
+            root.config(bg="systemTransparent")
         root.geometry("1x1+-10000+-10000")
-        self.k = root.winfo_fpixels("1i") / 96.0
+        # 画面、位置、尺寸都按屏幕像素算; ps = 一个窗口坐标单位是几个屏幕像素:
+        # Windows 是 1; Mac 的窗口坐标按点算, Retina 屏上是 2(只在和 Tk 打交道时换算, 见 move_window / pointer)。
+        # k = 界面缩放: 设计尺寸(100% 缩放下的像素)× k = 屏幕像素。
+        self.ps, self.surface, self.layered = 1, None, None
+        if MACOS:
+            self.ps = self.mac_window()
+            self.k = float(self.ps)
+        else:
+            self.k = root.winfo_fpixels("1i") / 96.0
 
         st = load_settings()
         set_lang(st.get("lang") or system_lang())
@@ -1592,9 +1817,11 @@ class Pet:
         self.scale_job = None
 
         self.provider = load_provider()
-        self.canvas = tk.Canvas(root, width=1, height=1, highlightthickness=0, bg="#010101")
+        self.canvas = tk.Canvas(root, width=1, height=1, highlightthickness=0,
+                                bg="systemTransparent" if MACOS else "#010101")
         self.canvas.pack()
-        self.left, self.top, self.right, self.bottom = work_area(root)
+        self.left, self.top, self.right, self.bottom = self.screen_area()
+        self.wheel_at = 0.0
 
         self.cache = OrderedDict()
         self.cache_bytes = 0
@@ -1635,11 +1862,11 @@ class Pet:
             self.render_panel_now()                          # 先画好面板, 窗口高度才算得对
         self.layout(first=True)
         root.update()
-        self.layered = None
-        try:
-            self.layered = LayeredWindow(root)
-        except Exception as e:
-            log_error(f"layered window unavailable: {e!r}")
+        if WINDOWS:
+            try:
+                self.layered = LayeredWindow(root)
+            except Exception as e:
+                log_error(f"layered window unavailable: {e!r}")
         self.photo = None
 
         c = self.canvas
@@ -1647,7 +1874,11 @@ class Pet:
         c.bind("<B1-Motion>", self.on_motion)
         c.bind("<ButtonRelease-1>", self.on_release)
         c.bind("<Double-Button-1>", self.on_double)
-        c.bind("<Button-3>", self.on_right)
+        if MACOS:           # Mac 上 Tk 把右键算成 2 号键; 只有一个键的触控板用 Control + 单击
+            for seq in ("<Button-2>", "<Button-3>", "<Control-Button-1>"):
+                c.bind(seq, self.on_right)
+        else:
+            c.bind("<Button-3>", self.on_right)
         c.bind("<MouseWheel>", self.on_wheel)
         c.bind("<Motion>", self.on_hover)
         c.bind("<Leave>", lambda e: setattr(self, "ui_hover_name", None))
@@ -1659,12 +1890,71 @@ class Pet:
         except Exception as e:
             log_error(f"tray icon: {e!r}")
             icon = None
-        self.tray = TrayIcon(icon, self.tray_menu)
+        try:
+            self.tray = TrayIcon(icon, self.tray_menu)
+        except Exception as e:
+            log_error(f"tray: {e!r}")
+            self.tray = NoTray()
         root.protocol("WM_DELETE_WINDOW", self.quit)        # 被别的程序要求关闭时也正常退出(会记住位置)
+        if MACOS:
+            self.mac_events()
 
         self.say(greeting(), 4)
         self.set_action("wave")
         self.tick()
+
+    # ---------- Mac ----------
+    def mac_window(self):
+        """Mac: 先把窗口建出来, 去掉阴影、每个桌面都在, 再叠一层 CALayer 按 Retina 像素显示(见 pet_macos)。
+        返回每个点对应几个像素; 叠不上就用 Tk 自己的图片显示(按 1 倍, Retina 屏上会糊一点)。
+        环境变量 CLAUDE_PET_NO_LAYER=1 强制用 Tk 的图片, CLAUDE_PET_PIXEL_SCALE=2 强制按两倍画(排查问题用)。"""
+        if MAC_IMPORT_ERROR:
+            log_error(f"pet_macos: {MAC_IMPORT_ERROR}")
+        if not pet_macos:
+            return 1
+        self.root.update()
+        try:
+            pet_macos.setup_window("Claude Pet")
+        except Exception as e:
+            log_error(f"mac window: {e!r}")
+        if os.environ.get("CLAUDE_PET_NO_LAYER"):
+            return 1
+        try:
+            info = pet_macos.screen_info()
+            scale = max(1, min(3, int(os.environ.get("CLAUDE_PET_PIXEL_SCALE") or round(info[1] if info else 1))))
+            self.surface = pet_macos.LayerSurface("Claude Pet", scale)
+            return scale
+        except Exception as e:
+            log_error(f"mac layer: {e!r}")
+            self.surface = None
+            return 1
+
+    def mac_events(self):
+        """Mac: 再打开一次程序(双击图标、登录项、源码版再跑一次)= 叫她出来; Cmd+Q、注销、kill = 正常退出(记住位置)。"""
+        ev = self.tray.events
+        if self.tray.hwnd and pet_macos:
+            try:
+                pet_macos.hide_dock_icon()                   # 有菜单栏图标了, 程序坞里就不放图标
+            except Exception as e:
+                log_error(f"dock icon: {e!r}")
+        self.root.createcommand("::tk::mac::ReopenApplication", lambda *a: ev.put("show"))
+        self.root.createcommand("::tk::mac::Quit", lambda *a: ev.put("quit"))
+        signal.signal(signal.SIGUSR1, lambda *a: ev.put("show"))
+        signal.signal(signal.SIGTERM, lambda *a: ev.put("quit"))
+
+    # ---------- 坐标: 屏幕像素 ↔ 窗口坐标 ----------
+    def screen_area(self):
+        """能站的范围(屏幕像素)。"""
+        return tuple(int(round(v * self.ps)) for v in work_area(self.root))
+
+    def pointer(self):
+        """鼠标位置(屏幕像素)。"""
+        mx, my = self.root.winfo_pointerxy()
+        return mx * self.ps, my * self.ps
+
+    def move_window(self, pos=None):
+        x, y = pos if pos is not None else (int(self.x), int(self.y))
+        self.root.geometry(f"+{int(x / self.ps)}+{int(y / self.ps)}")
 
     # ---------- 尺寸 ----------
     def layout(self, first=False):
@@ -1680,8 +1970,10 @@ class Pet:
         if self.expanded and self.panel_img is not None:
             top_area = max(top_area, self.panel_img.height - self.provider.head_top(self.char_px) + int(4 * k))
         tb = int(50 * k)
+        ps = self.ps
         W = max(self.cw, int(272 * k))
         H = top_area + self.ch + tb
+        W, H = -(-W // ps) * ps, -(-H // ps) * ps          # Mac: 窗口大小按点算, 凑成 ps 的整数倍
         self.ground = self.bottom - H
         if first:                                           # 站回上次的位置; 第一次运行才随便找个地方
             cx = self.saved_cx
@@ -1694,9 +1986,9 @@ class Pet:
         self.x = min(max(self.x, self.left), self.right - W)
         self.W, self.H = W, H
         self.pet_x, self.pet_y = (W - self.cw) // 2, top_area
-        self.canvas.config(width=W, height=H)
+        self.canvas.config(width=W // ps, height=H // ps)
         self.last_content = None
-        self.root.geometry(f"{W}x{H}+{int(self.x)}+{int(self.y)}")
+        self.root.geometry(f"{W // ps}x{H // ps}+{int(self.x / ps)}+{int(self.y / ps)}")
 
     def set_scale(self, s, announce=False):
         s = round(min(SCALE_MAX, max(SCALE_MIN, s)), 2)
@@ -1872,7 +2164,7 @@ class Pet:
     # ---------- 打开 Claude ----------
     def open_link(self, target, ok_text=None):
         try:
-            os.startfile(target)
+            open_target(target)
             if ok_text:
                 self.say(ok_text, 2)
             return True
@@ -1891,6 +2183,15 @@ class Pet:
         self.set_action("wave")
 
     def open_claude(self):
+        if MACOS:                                           # 先按 bundle id 找 Claude 桌面版, 再按名字, 都不行就用链接
+            for args in (["-b", MAC_CLAUDE_BUNDLE], ["-a", "Claude"]):
+                try:
+                    open_target(*args)
+                    return
+                except Exception:
+                    pass
+            self.open_link("claude://claude.ai/new")
+            return
         try:
             os.startfile("shell:AppsFolder\\" + CLAUDE_APP_ID)
         except Exception:
@@ -2033,14 +2334,16 @@ class Pet:
             actions[name]()
 
     def on_hover(self, e):
-        self.ui_hover_name = self.hit_test(e.x, e.y)          # 只管按钮高亮; 界面出不出来看 poll_hover
+        self.ui_hover_name = self.hit_test(e.x * self.ps, e.y * self.ps)   # 只管按钮高亮; 界面出不出来看 poll_hover
 
     def poll_hover(self, now):
         """每一帧看鼠标在不在她身上(不靠鼠标事件, 鼠标停着不动也算): 停 HOVER_SHOW_SECS 后叫出界面;
         界面出来以后在界面上也算, 离开 HOVER_HIDE_SECS 后收起。"""
         box = self.hover_box
-        mx, my = self.root.winfo_pointerxy()
+        mx, my = self.pointer()
         x, y = mx - self.x, my - self.y
+        if MACOS and not self.ui_pressed:                     # Mac: 程序不在前台时收不到移动事件, 按钮高亮也靠这里
+            self.ui_hover_name = self.hit_test(x, y)
         if box is None or not (box[0] <= x <= box[2] and box[1] <= y <= box[3]):
             self.hover_since = None
             return
@@ -2098,26 +2401,44 @@ class Pet:
             self.show(img, pos)
             self.last_content = content
         elif pos != self.last_pos:
-            self.root.geometry(f"+{pos[0]}+{pos[1]}")
+            self.move_window(pos)
         self.last_pos = pos
 
     def show(self, img, pos):
+        moved = pos != self.last_pos
+        if self.surface is not None:                        # Mac: 叠在窗口上的 CALayer, 按 Retina 像素显示
+            try:
+                ok = self.surface.show(img)
+            except Exception as e:
+                ok = False
+                log_error(f"layer show: {e!r}")
+            if ok:
+                if moved:
+                    self.move_window(pos)
+                return
+            log_error("CALayer failed, falling back to Tk image")
+            self.surface = None
         if self.layered is not None:
             if self.layered.show(img, *pos):
-                if pos != self.last_pos:
-                    self.root.geometry(f"+{pos[0]}+{pos[1]}")
+                if moved:
+                    self.move_window(pos)
                 return
             log_error("UpdateLayeredWindow failed, falling back to color-key window")
             self.layered = None
             self.root.attributes("-transparentcolor", "#ff00ff")
             self.canvas.config(bg="#ff00ff")
         from PIL import ImageTk
-        hard = img.copy()
-        hard.putalpha(hard.getchannel("A").point(lambda v: 255 if v >= 128 else 0))
-        self.photo = ImageTk.PhotoImage(hard)
+        if MACOS:           # Tk 在 Mac 上按点画图, 半透明也能透出去; Retina 屏上先缩到一倍(会糊一点)
+            if self.ps > 1:
+                img = img.resize((img.width // self.ps, img.height // self.ps), Image.LANCZOS)
+            self.photo = ImageTk.PhotoImage(img)
+        else:
+            hard = img.copy()
+            hard.putalpha(hard.getchannel("A").point(lambda v: 255 if v >= 128 else 0))
+            self.photo = ImageTk.PhotoImage(hard)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
-        self.root.geometry(f"+{pos[0]}+{pos[1]}")
+        self.move_window(pos)
 
     # ---------- 主循环 ----------
     def tick(self):
@@ -2149,6 +2470,8 @@ class Pet:
             self.next_blink = now + random.uniform(2.5, 6.0)
         self.update_look(now)
         self.poll_hover(now)
+        if MACOS:
+            self.menu.poll(now)
 
         u = self.char_px / 190.0
         if self.dragging:
@@ -2196,7 +2519,7 @@ class Pet:
         if not self.follow or self.action != "idle":
             self.look_dir = None
             return
-        mx, my = self.root.winfo_pointerxy()
+        mx, my = self.pointer()
         hx = self.x + self.W / 2
         hy = self.y + self.pet_y + self.provider.head_top(self.char_px) + self.char_px * 0.22
         dx, dy = mx - hx, my - hy
@@ -2209,34 +2532,38 @@ class Pet:
         self.look_dir = int(round(ang / 22.5)) % 16
 
     # ---------- 交互 ----------
+    # 事件里的坐标是窗口坐标(Mac 上是点), 乘 ps 换成屏幕像素
     def on_press(self, e):
         self.menu.close()
-        hit = self.hit_test(e.x, e.y)
+        ps = self.ps
+        hit = self.hit_test(e.x * ps, e.y * ps)
         if hit:                                   # 点在卡片 / 工具条 / 面板按钮上
             self.ui_pressed = hit
             return
         self.mouse_down, self.drag_moved = True, False
-        self.press = (e.x_root, e.y_root)
-        self.off = (e.x_root - self.x, e.y_root - self.y)
+        self.press = (e.x_root * ps, e.y_root * ps)
+        self.off = (e.x_root * ps - self.x, e.y_root * ps - self.y)
 
     def on_motion(self, e):
         if not self.mouse_down:
             return
-        if not self.drag_moved and (abs(e.x_root - self.press[0]) > 5 or abs(e.y_root - self.press[1]) > 5):
+        ps = self.ps
+        rx, ry = e.x_root * ps, e.y_root * ps
+        if not self.drag_moved and (abs(rx - self.press[0]) > 5 * ps or abs(ry - self.press[1]) > 5 * ps):
             self.drag_moved = self.dragging = True
             self.falling = False
             self.set_action("drag", 10 ** 6)
         if self.dragging:
-            self.x = min(max(e.x_root - self.off[0], self.left), self.right - self.W)
-            self.y = min(e.y_root - self.off[1], self.ground)
-            self.root.geometry(f"+{int(self.x)}+{int(self.y)}")
+            self.x = min(max(rx - self.off[0], self.left), self.right - self.W)
+            self.y = min(ry - self.off[1], self.ground)
+            self.move_window()
             self.last_pos = (int(self.x), int(self.y))
 
     def on_release(self, e):
         self.mouse_down = False
         if self.ui_pressed:
             name, self.ui_pressed = self.ui_pressed, None
-            if self.hit_test(e.x, e.y) == name:
+            if self.hit_test(e.x * self.ps, e.y * self.ps) == name:
                 self.ui_action(name)
             return
         if self.ignore_release:
@@ -2265,7 +2592,7 @@ class Pet:
         self.set_action("wave")
 
     def on_double(self, e):
-        if self.hit_test(e.x, e.y):               # 双击按钮只算一次点击
+        if self.hit_test(e.x * self.ps, e.y * self.ps):     # 双击按钮只算一次点击
             self.ignore_release = True
             return
         if self.click_job:
@@ -2276,11 +2603,21 @@ class Pet:
         self.say(tr("hup"), 1.5)
 
     def on_right(self, e):
+        if e.num == 1:                            # Mac 的 Control + 单击: 松手时别再算一次单击
+            self.ignore_release = True
+            self.mouse_down = False
         if time.time() - self.usage.last_scan > 15:
             self.usage.refresh_async()
-        self.menu.show(e.x_root, e.y_root)
+        self.menu.show(e.x_root, e.y_root)                  # 菜单按窗口坐标摆, 不用换算
 
     def on_wheel(self, e):
+        if not e.delta:
+            return
+        if MACOS:                                 # 触控板一划会来一长串滚动事件: 0.3 秒里只算一下
+            now = time.time()
+            if now - self.wheel_at < 0.3:
+                return
+            self.wheel_at = now
         step = 0.1 if e.delta > 0 else -0.1
         self.scale_target = min(SCALE_MAX, max(SCALE_MIN, self.scale_target + step))
         if self.scale_job:
@@ -2328,11 +2665,17 @@ class Pet:
 
     def toggle_hooks(self):
         on = not hooks_connected()
+        if on and app_needs_move():                         # 写进去的路径下次就没了, 先请用户把她挪进“应用程序”
+            self.say(tr("move_first"), 5)
+            return
         err = set_hooks(on)
         self.say(tr(err) if err else tr("hooks_on" if on else "hooks_off"), 4)
 
     def toggle_autostart(self):
         on = not autostart_on()
+        if on and app_needs_move():
+            self.say(tr("move_first"), 5)
+            return
         ok = set_autostart(on)
         self.say(tr("autostart_on" if on else "autostart_off") if ok else tr("autostart_fail"), 3)
 
@@ -2390,7 +2733,7 @@ class Pet:
         if not self.hidden or self.quitting:
             return
         self.hidden = False
-        self.left, self.top, self.right, self.bottom = work_area(self.root)   # 藏着时任务栏 / 分辨率可能变了
+        self.left, self.top, self.right, self.bottom = self.screen_area()   # 藏着时任务栏 / 分辨率可能变了
         self.layout()
         self.last_water = self.last_stand = time.time()      # 回来后提醒重新计时
         self.set_action("wave")
@@ -2430,7 +2773,8 @@ class Pet:
         e = self.quota_estimate()
         if e:
             lines.append(tr("tray_left", p=f"{max(0.0, 100.0 - e['percent']):.0f}"))
-        lines.append(tr("tray_click_show") if self.hidden else tr("tray_click_hide"))
+        if not MACOS:                                        # Mac 的菜单栏图标一点就出菜单, 没有“单击显示”
+            lines.append(tr("tray_click_show") if self.hidden else tr("tray_click_hide"))
         return "\n".join(lines)
 
     def quit(self):
@@ -2451,7 +2795,27 @@ class Pet:
 
 
 def already_running():
-    """同一时间只开一只: 开机自启的和手动打开的不会重复。"""
+    """同一时间只开一只: 开机自启的和手动打开的不会重复。
+    Windows 用命名互斥锁; Mac 锁住 ~/Library/Caches 里的一个文件(里面写着 pid, 第二只靠它叫第一只出来)。"""
+    if not WINDOWS:
+        import fcntl
+        try:
+            os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+            fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return True
+        except OSError:
+            os.close(fd)
+            return False
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        globals()["_LOCK_FD"] = fd                           # 一直开着, 进程退出时系统自动解锁
+        return False
     try:
         k32 = ctypes.windll.kernel32
         k32.CreateMutexW.restype = wt.HANDLE
