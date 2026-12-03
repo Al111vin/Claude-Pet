@@ -1869,7 +1869,7 @@ class Pet:
                 self.layered = LayeredWindow(root)
             except Exception as e:
                 log_error(f"layered window unavailable: {e!r}")
-        self.photo = None
+        self.photo = None                                    # 退回 Tk 自己画时, 画布上的图片(一层或两层)
 
         c = self.canvas
         c.bind("<ButtonPress-1>", self.on_press)
@@ -2431,19 +2431,27 @@ class Pet:
             self.layered = None
             self.root.attributes("-transparentcolor", "#ff00ff")
             self.canvas.config(bg="#ff00ff")
-        if MACOS:           # Tk 在 Mac 上按点画图, 半透明也能透出去; Retina 屏上先缩到一倍(会糊一点)
-            if self.ps > 1:
-                img = img.resize((img.width // self.ps, img.height // self.ps), Image.LANCZOS)
-            buf = io.BytesIO()                      # 交给 Tk 自己读 PNG(不经过 Pillow 的 ImageTk)
-            img.save(buf, "PNG", compress_level=1)
-            self.photo = tk.PhotoImage(master=self.root, data=base64.b64encode(buf.getvalue()).decode("ascii"))
+        # Tk 自己画: 边缘按一半透明度切齐
+        if MACOS and self.ps > 1:                           # Tk 在 Mac 上按点画图, Retina 屏上先缩到一倍(会糊一点)
+            img = img.resize((img.width // self.ps, img.height // self.ps), Image.LANCZOS)
+        mask = img.getchannel("A").point(lambda v: 255 if v >= 128 else 0, "1")
+        hard = img.copy()
+        hard.putalpha(mask)
+        if MACOS:
+            # Tk 在 Mac 上把图片按 SourceAtop 画进窗口: 只画在已经不透明的地方, 透明窗口上直接画什么都看不见。
+            # 所以先垫一张同样形状的黑白位图(位图照常画), 图片再画在上面
+            buf = io.BytesIO()
+            mask.save(buf, "XBM")
+            base = tk.BitmapImage(master=self.root, data=buf.getvalue().decode("ascii"), foreground=C_TEXT)
+            buf = io.BytesIO()
+            hard.save(buf, "PNG", compress_level=1)
+            self.photo = [base, tk.PhotoImage(master=self.root, data=base64.b64encode(buf.getvalue()).decode("ascii"))]
         else:
             from PIL import ImageTk
-            hard = img.copy()
-            hard.putalpha(hard.getchannel("A").point(lambda v: 255 if v >= 128 else 0))
-            self.photo = ImageTk.PhotoImage(hard)
+            self.photo = [ImageTk.PhotoImage(hard)]
         self.canvas.delete("all")
-        self.canvas.create_image(0, 0, anchor="nw", image=self.photo)
+        for im in self.photo:                               # 按顺序叠: 先画的在下面
+            self.canvas.create_image(0, 0, anchor="nw", image=im)
         self.move_window(pos)
 
     # ---------- 主循环 ----------

@@ -380,14 +380,21 @@ def tk_image_test(rep, p, pm):
         im.save(buf, "PNG")
         return tk.PhotoImage(data=base64.b64encode(buf.getvalue()).decode())
 
+    def on_bitmap(im):
+        """和桌宠退回 Tk 时一样: 先垫一张同样形状的黑色位图, 再画 PNG(Tk 按 SourceAtop 画图片)。"""
+        buf = io.BytesIO()
+        im.getchannel("A").point(lambda v: 255 if v >= 128 else 0, "1").save(buf, "XBM")
+        return [tk.BitmapImage(data=buf.getvalue().decode("ascii"), foreground="black"), png(im)]
+
     red, blue, green = (230, 40, 40), (40, 80, 230), (40, 170, 60)
-    # (名字, 透明窗口?, 怎么做图片(None = 画布上的方块), 颜色, 像桌宠的窗口那样: 先在屏幕外 1x1、再 setup_window)
+    # (名字, 透明窗口?, 怎么做图片(None = 画布上的方块; 一串 = 按顺序叠), 颜色, 像桌宠的窗口那样: 先在屏幕外 1x1、再 setup_window)
     cases = [("ImageTk", True, ImageTk.PhotoImage, red, False),
              ("PNG PhotoImage", True, png, blue, False),
              ("canvas rectangle", True, None, green, False),
              ("ImageTk in an opaque window", False, ImageTk.PhotoImage, red, False),
              ("ImageTk set up like the pet window", True, ImageTk.PhotoImage, red, True),
-             ("PNG set up like the pet window", True, png, blue, True)]
+             ("PNG set up like the pet window", True, png, blue, True),
+             ("PNG on a bitmap, set up like the pet window", True, on_bitmap, blue, True)]
     wins, keep = [], []
     for i, (name, clear, make, color, like_pet) in enumerate(cases):
         w = tk.Toplevel(p.root)
@@ -410,9 +417,10 @@ def tk_image_test(rep, p, pm):
         c = tk.Canvas(w, width=size, height=size, bg=bg, highlightthickness=0)
         c.pack()
         if make:
-            ph = make(square(color))
-            keep.append(ph)
-            c.create_image(0, 0, anchor="nw", image=ph)
+            made = make(square(color))
+            for ph in made if isinstance(made, list) else [made]:
+                keep.append(ph)
+                c.create_image(0, 0, anchor="nw", image=ph)
         else:
             c.create_rectangle(10, 10, size - 10, size - 10, fill="#%02x%02x%02x" % color, outline="")
         x = x0 + i * (size + gap)
@@ -509,6 +517,10 @@ def check_source(rep):
     rep.check("single-instance lock", dp.already_running() is False)
     p = dp.Pet()
     p.root.winfo_pointerxy = lambda: (1, 1)       # 鼠标“在左上角”: 不管 Mac 上真鼠标停在哪, 结果都一样
+    # Tk 回调里的异常本来只打到 stderr(注释里看不到): 收起来, 最后写进结果
+    tk_errors = []
+    p.root.report_callback_exception = lambda et, ev, tb: tk_errors.append(
+        "".join(traceback.format_exception(et, ev, tb))[-1500:])
     rep.info(f"SIGTERM after start: {signal_state(signal.SIGTERM)}")
     shown = {}
     real_show = p.show
@@ -533,8 +545,8 @@ def check_source(rep):
         else:
             rep.check("CALayer in use", p.surface is not None)
         if p.surface is None:
-            photo = (p.photo.width(), p.photo.height()) if p.photo else None
-            rep.info(f"Tk canvas: items {p.canvas.find_all()}, bbox {p.canvas.bbox('all')}, photo {photo}, "
+            photo = [(type(im).__name__, im.width(), im.height()) for im in p.photo or []]
+            rep.info(f"Tk canvas: items {p.canvas.find_all()}, bbox {p.canvas.bbox('all')}, images {photo}, "
                      f"canvas {p.canvas.winfo_width()}x{p.canvas.winfo_height()}, attributes {p.root.attributes()}")
         if want_ps:
             rep.check(f"pixel scale is {want_ps}", ps == want_ps, ps)
@@ -658,23 +670,41 @@ def check_source(rep):
     except Exception:
         rep.crash("Tk image test")
 
-    # 退出: SIGTERM(注销、在终端里 kill)= 正常退出, 记住位置。信号从另一个进程发来, 和注销时一样
+    # 退出: SIGTERM(注销、在终端里 kill)= 正常退出, 记住位置。信号从另一个进程发来, 和注销时一样。
+    # 和真的程序一样跑 mainloop: 她 destroy 以后 mainloop 自己返回; 8 秒还没退, 看门狗停下 mainloop
     rep.info(f"SIGTERM before quitting: {signal_state(signal.SIGTERM)}")
+    calls, timed_out = {}, []
+    real_quit, real_destroy = p.quit, p.root.destroy
+
+    def spy_on(name, fn):
+        def wrapped(*a):
+            calls[name] = round(time.time() - t0, 2)
+            return fn(*a)
+        return wrapped
+    p.quit, p.root.destroy = spy_on("quit", real_quit), spy_on("destroy", real_destroy)
+    p.root.after(8000, lambda: (timed_out.append(True), p.root.quit()))
     t0 = time.time()
     run(["kill", "-TERM", str(os.getpid())])
-    alive, quit_at, end = True, None, time.time() + 8
-    while alive and time.time() < end:
+    try:
+        p.root.mainloop()
+    except Exception:
+        rep.crash("mainloop")
+    alive = True
+    try:
+        p.root.winfo_exists()
+    except tk.TclError:                                     # 程序已经 destroy 了
+        alive = False
+    if alive:
+        rep.info(f"still running: after {p.root.tk.call('after', 'info')}, children {list(p.root.children)}")
         try:
-            p.root.update()
-            if p.quitting and quit_at is None:
-                quit_at = round(time.time() - t0, 2)
-            time.sleep(0.01)
-        except tk.TclError:
-            alive = False
+            real_destroy()
+        except Exception as e:
+            rep.info(f"destroy by hand: {e!r}")
     p.tray.stop()
     st = read_json(dp.SETTINGS_FILE)
     rep.check("SIGTERM quits and saves her place", not alive and "cx" in st and st.get("panel") is True,
-              f"quitting={p.quitting} (after {quit_at}s), still running={alive}, settings={st}")
+              f"called after (s): {calls}, still running={alive}, watchdog={bool(timed_out)}, settings={st}")
+    rep.check("no errors in Tk callbacks", not tk_errors, "\n".join(tk_errors)[-3000:])
     log = read_text(dp.LOG_FILE)
     rep.check("nothing in pet_error.log", not log.strip(), log[-3000:])
 
@@ -699,8 +729,8 @@ def check_app(rep, app):
         rep.check("licenses inside the app", names == ["LICENSE-artwork.md", "LICENSE.txt", "THIRD-PARTY-LICENSES.txt"],
                   names)
         third = read_text(os.path.join(lic, "THIRD-PARTY-LICENSES.txt"))
-        rep.check("Tcl/Tk license text is there", "Regents of the University of California" in third,
-                  f"{len(third)} chars")
+        rep.check("Tcl/Tk license text is there",                # 原文在 “University of” 后面换行
+                  "Regents of the University of California" in " ".join(third.split()), f"{len(third)} chars")
         rep.check("atlas inside", os.path.exists(os.path.join(c, "Resources", "pet", "atlas.png")))
         rep.info(f"archs: {run(['lipo', '-archs', main]).stdout.strip()} | "
                  f"size: {run(['du', '-sh', app]).stdout.split()[0]}")
