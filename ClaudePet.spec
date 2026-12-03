@@ -42,16 +42,17 @@ def third_party_licenses():
     # Python 的许可: Windows 在安装文件夹里, Mac / Linux 在标准库文件夹里
     py = [p for p in (os.path.join(sys.base_prefix, "LICENSE.txt"), os.path.join(stdlib, "LICENSE.txt"))
           if os.path.exists(p)]
-    # Tcl 和 Tk 用的是同一份许可; python.org 的 Windows 安装包只带了 Tk 那份
+    # Tcl 和 Tk 用的是同一份许可; python.org 的 Windows 安装包只带了 Tk 那份, Mac 安装包一份都没带,
+    # 就用仓库里 third_party/tk-license.terms(从 Windows 的 Python 里原样复制的)
     tcltk = [p for p in (os.path.join(lib, f"tk{tkinter.TkVersion}", "license.terms"),
-                         os.path.join(tcl_lib, "license.terms"), *sorted(glob.glob(os.path.join(lib, "t*", "license.terms"))))
+                         os.path.join(tcl_lib, "license.terms"), *sorted(glob.glob(os.path.join(lib, "t*", "license.terms"))),
+                         os.path.join(SPECPATH, "third_party", "tk-license.terms"))
              if os.path.exists(p)]
     if not py:
         raise SystemExit(f"Python LICENSE.txt not found in {sys.base_prefix} or {stdlib}")
-    parts = [("Python", _read(py[0])),
-             # 找不到 Tcl/Tk 的许可文件时留个链接(Mac 自检会把这个情况报出来, 见 .github/scripts/macos_check.py)
-             ("Tcl/Tk", _read(tcltk[0]) if tcltk else
-              "license.terms not found when building. See https://www.tcl-lang.org/software/tcltk/license.html")]
+    if not tcltk:
+        raise SystemExit("Tcl/Tk license.terms not found")
+    parts = [("Python", _read(py[0])), ("Tcl/Tk", _read(tcltk[0]))]
     pillow = importlib.metadata.distribution("pillow")
     parts += [("Pillow", _read(pillow.locate_file(f))) for f in pillow.files or []
               if os.path.basename(str(f)).upper().startswith("LICENSE")]

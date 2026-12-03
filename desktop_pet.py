@@ -12,9 +12,11 @@
       她会跟着切换动作, 右键菜单里能看到任务完成度。
 菜单:  还能新建 Code 会话 / 新建聊天 / 打开 Claude / 查看套餐用量(用 claude:// 链接打开桌面版)。
 """
+import base64
 import bisect
 import ctypes
 import glob
+import io
 import json
 import math
 import os
@@ -708,10 +710,6 @@ class NoTray:
         pass
 
 
-if MACOS:
-    TrayIcon = pet_macos.MenuBarIcon if pet_macos else NoTray       # 菜单栏右上角的图标, 用法和托盘图标一样
-
-
 # ======================= 形象来源 =======================
 class VectorArt:
     """claude_art.py 里用代码画的形象。"""
@@ -1393,6 +1391,9 @@ class LocalUsage:
 
 
 # ======================= 右键菜单(Claude 风格卡片) =======================
+MENU_TITLE = "Claude Pet menu"         # 右键菜单窗口的名字(看不见; Mac 自检靠它找到菜单窗口)
+
+
 class PopupMenu:
     def __init__(self, pet):
         self.pet = pet
@@ -1481,6 +1482,7 @@ class PopupMenu:
         H = pad * 2 + hh + sh + foot + sum(row_h(r) for r in rows)
         left, top, right, bottom = (v / p.ps for v in (p.left, p.top, p.right, p.bottom))
         win = tk.Toplevel(p.root)
+        win.title(MENU_TITLE)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         bg = C_BG
@@ -1890,8 +1892,10 @@ class Pet:
         except Exception as e:
             log_error(f"tray icon: {e!r}")
             icon = None
+        # Windows: 右下角的托盘图标; Mac: 菜单栏右上角的图标(用法一样)
+        tray_class = TrayIcon if WINDOWS else (pet_macos.MenuBarIcon if pet_macos else NoTray)
         try:
-            self.tray = TrayIcon(icon, self.tray_menu)
+            self.tray = tray_class(icon, self.tray_menu)
         except Exception as e:
             log_error(f"tray: {e!r}")
             self.tray = NoTray()
@@ -2427,12 +2431,14 @@ class Pet:
             self.layered = None
             self.root.attributes("-transparentcolor", "#ff00ff")
             self.canvas.config(bg="#ff00ff")
-        from PIL import ImageTk
         if MACOS:           # Tk 在 Mac 上按点画图, 半透明也能透出去; Retina 屏上先缩到一倍(会糊一点)
             if self.ps > 1:
                 img = img.resize((img.width // self.ps, img.height // self.ps), Image.LANCZOS)
-            self.photo = ImageTk.PhotoImage(img)
+            buf = io.BytesIO()                      # 交给 Tk 自己读 PNG(不经过 Pillow 的 ImageTk)
+            img.save(buf, "PNG", compress_level=1)
+            self.photo = tk.PhotoImage(master=self.root, data=base64.b64encode(buf.getvalue()).decode("ascii"))
         else:
+            from PIL import ImageTk
             hard = img.copy()
             hard.putalpha(hard.getchannel("A").point(lambda v: 255 if v >= 128 else 0))
             self.photo = ImageTk.PhotoImage(hard)

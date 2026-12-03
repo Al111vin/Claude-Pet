@@ -1,8 +1,10 @@
 """macOS 自检: 在 GitHub Actions 的 Mac 上跑(见 .github/workflows/macos.yml)。
 
 结果用注释(annotation)报告: 公开仓库的注释不用登录就能从 GitHub API 读到(任务日志要登录才能看)。
-每一步最后有一条 "summary <检查名>" 的 notice 列出所有结果; 截图压成 JPEG、base64 分段放在
-"img <检查名> <图名> 1/2" 这样的 notice 里(同一步里的 notice 别超过 10 条)。
+- 每一步最后有 "summary <检查名>" 的 notice 列出所有结果(步骤里的注释一条最多 4096 个字符,
+  长了分成 "summary <检查名> 1/2" 几条)。
+- 截图太大, 放不进步骤的注释: 每个任务另建一个 check run("screenshots (macos-15)"), JPEG 的 base64
+  分段放在它的注释里(一条最多 64 KB), 标题是 "img <检查名> <图名> 1/2"。建不了时退回到步骤的 notice 里。
 
     python .github/scripts/macos_check.py lint                     pyflakes(有未定义的名字算失败)
     python .github/scripts/macos_check.py source                   源码版: 字体、两个开关、真的开一只桌宠
@@ -10,6 +12,7 @@
     python .github/scripts/macos_check.py version                  打印版本号(压缩包的名字用)
 
 CLAUDE_PET_PIXEL_SCALE / CLAUDE_PET_NO_LAYER 环境变量原样交给桌宠(见 desktop_pet.Pet.mac_window)。
+GH_TOKEN / HEAD_SHA / CHECK_LABEL 由工作流给(建放截图的 check run 用)。
 都在临时的 HOME 里跑, 不碰真的 ~/.claude、设置和登录启动项。
 """
 import base64
@@ -27,10 +30,13 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.error
+import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(REPO, "check-output")
-CHUNK = 40000                       # 每条 notice 放多少个 base64 字符
+NOTE_CHUNK = 3500                   # 步骤里的注释最多 4096 个字符(多的被截掉), 换行转义后还要变长, 留点余量
+API_CHUNK = 60000                   # check run 的注释最多 64 KB
 BUNDLE_ID = "io.github.al111vin.claudepet"
 # 钩子的测试输入: 一次 TodoWrite(写任务进度), 桌宠的面板里就有任务可看
 HOOK_INPUT = {"session_id": "ci-check", "cwd": "/tmp/Travel photos", "tool_name": "TodoWrite",
@@ -49,9 +55,51 @@ def annotate(kind, title, msg):
     print(f"::{kind} title={title}::{_esc(msg)}", flush=True)
 
 
+def gh_api(method, path, body=None):
+    """用这个任务的令牌调 GitHub API(工作流里给了 checks: write)。"""
+    token, repo = os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
+    if not (token and repo and os.environ.get("HEAD_SHA")):
+        raise RuntimeError("no GH_TOKEN / GITHUB_REPOSITORY / HEAD_SHA")
+    import ssl
+    try:
+        import certifi                                  # python.org 的 Python 自己不带根证书
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ctx = ssl.create_default_context()
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/{path}", method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "claude-pet-macos-check",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code}: {e.read()[:300]!r}") from None
+
+
+SCREENS = {"title": "Screenshots from the macOS check",
+           "summary": "Each annotation holds part of a JPEG in base64. Its title says which check, which picture and "
+                      "which part: `img <check> <picture> <part>/<parts>`. See .github/scripts/macos_check.py."}
+
+
+def screens_run():
+    """这个任务放截图的 check run: 第一次用时建出来, id 记在 check-output/ 里给后面的步骤用。"""
+    path = os.path.join(OUT, "screens-check-run.txt")
+    if os.path.exists(path):
+        return int(read_text(path).strip())
+    label = os.environ.get("CHECK_LABEL") or f"macOS {platform.mac_ver()[0]}"
+    created = gh_api("POST", "check-runs", {"name": f"screenshots ({label})", "head_sha": os.environ["HEAD_SHA"],
+                                            "status": "completed", "conclusion": "neutral", "output": SCREENS})
+    with open(path, "w") as f:
+        f.write(str(created["id"]))
+    return created["id"]
+
+
 class Report:
     def __init__(self, name):
-        self.name, self.lines, self.failed, self.notices = name, [], [], 0
+        self.name, self.lines, self.failed, self.images = name, [], [], []
         os.makedirs(OUT, exist_ok=True)
 
     def info(self, text):
@@ -72,7 +120,8 @@ class Report:
     def crash(self, where):
         self.check(f"crashed in {where}", False, traceback.format_exc()[-3000:])
 
-    def image(self, label, img, max_side=900, quality=68):
+    def image(self, label, img, max_side=1600, quality=80):
+        """截图先存成 PNG(在 check-output 里, 随任务上传), 再压成 JPEG 攒着, 最后(finish)一起发出去。"""
         img = img.convert("RGB")
         img.save(os.path.join(OUT, f"{self.name}-{label}.png"))
         if max(img.size) > max_side:
@@ -80,22 +129,54 @@ class Report:
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=quality, optimize=True)
         data = base64.b64encode(buf.getvalue()).decode()
-        parts = [data[i:i + CHUNK] for i in range(0, len(data), CHUNK)]
-        if self.notices + len(parts) > 8:                       # 留一条给 summary
-            self.info(f"image {label} not sent ({len(parts)} parts, too many notices)")
-            return
-        for i, part in enumerate(parts):
-            annotate("notice", f"img {self.name} {label} {i + 1}/{len(parts)}", part)
-        self.notices += len(parts)
+        self.images.append((label, data))
         self.info(f"image {label}: {img.size[0]}x{img.size[1]}, {len(data)} chars, "
                   f"md5 {hashlib.md5(data.encode()).hexdigest()}")
 
+    def send_images(self):
+        if not self.images:
+            return
+        try:
+            run_id = screens_run()
+            notes = []
+            for label, data in self.images:
+                parts = [data[i:i + API_CHUNK] for i in range(0, len(data), API_CHUNK)]
+                notes += [{"path": ".github/scripts/macos_check.py", "start_line": 1, "end_line": 1,
+                           "annotation_level": "notice", "title": f"img {self.name} {label} {i + 1}/{len(parts)}",
+                           "message": part} for i, part in enumerate(parts)]
+            for i in range(0, len(notes), 10):             # 一次最多 50 条; 10 条一次, 请求不会太大
+                gh_api("PATCH", f"check-runs/{run_id}", {"output": {**SCREENS, "annotations": notes[i:i + 10]}})
+            self.info(f"images sent to check run {run_id} ({len(notes)} annotations)")
+            return
+        except Exception as e:
+            self.info(f"images not sent to a check run ({e!r}), sending what fits as notices")
+        left = 6                                           # 一步最多 10 条 notice, 剩下的给 summary
+        for label, data in self.images:
+            parts = [data[i:i + NOTE_CHUNK] for i in range(0, len(data), NOTE_CHUNK)]
+            if len(parts) > left:
+                self.info(f"image {label} not sent ({len(parts)} parts)")
+                continue
+            for i, part in enumerate(parts):
+                annotate("notice", f"img {self.name} {label} {i + 1}/{len(parts)}", part)
+            left -= len(parts)
+
     def finish(self):
+        self.send_images()
         head = f"{self.name}: " + (f"{len(self.failed)} FAILED" if self.failed else "all passed")
         text = head + "\n" + "\n".join(self.lines)
         with open(os.path.join(OUT, f"{self.name}.txt"), "w", encoding="utf-8") as f:
             f.write(text + "\n")
-        annotate("notice", f"summary {self.name}", text[:60000])
+        parts, cur = [], ""
+        for line in text.split("\n"):
+            line = line[:NOTE_CHUNK]
+            if cur and len(cur) + 1 + len(line) > NOTE_CHUNK:
+                parts.append(cur)
+                cur = line
+            else:
+                cur = f"{cur}\n{line}" if cur else line
+        parts.append(cur)
+        for i, part in enumerate(parts):
+            annotate("notice", f"summary {self.name}" + (f" {i + 1}/{len(parts)}" if len(parts) > 1 else ""), part)
         return 1 if self.failed else 0
 
 
@@ -192,16 +273,38 @@ def compare_drawn(frame, shot, bg):
             "shot": f"{shot.size[0]}x{shot.size[1]}", "frame": f"{frame.size[0]}x{frame.size[1]}"}
 
 
-def side_by_side(images, gap=10):
-    from PIL import Image
-    images = [im.convert("RGB") for im in images if im is not None]
-    out = Image.new("RGB", (sum(im.width for im in images) + gap * (len(images) - 1),
-                            max(im.height for im in images)), (128, 0, 128))
-    x = 0
-    for im in images:
-        out.paste(im, (x, 0))
-        x += im.width + gap
-    return out
+# ---- 信号: 现在由谁处理(C 层面登记的函数, 看是不是被别的库换掉了), 主线程有没有屏蔽 ----
+class _Sigaction(ctypes.Structure):                    # macOS 的 struct sigaction
+    _fields_ = [("handler", ctypes.c_void_p), ("mask", ctypes.c_uint32), ("flags", ctypes.c_int)]
+
+
+class _DlInfo(ctypes.Structure):
+    _fields_ = [("fname", ctypes.c_char_p), ("fbase", ctypes.c_void_p), ("sname", ctypes.c_char_p),
+                ("saddr", ctypes.c_void_p)]
+
+
+def signal_state(sig):
+    try:
+        libc = ctypes.CDLL(None)
+        libc.sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_Sigaction)]
+        libc.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
+        libc.pthread_sigmask.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        old = _Sigaction()
+        if libc.sigaction(sig, None, ctypes.byref(old)) != 0:
+            return "sigaction failed"
+        h = old.handler or 0
+        if h in (0, 1):
+            who = ("SIG_DFL", "SIG_IGN")[h]
+        else:
+            info = _DlInfo()
+            who = (f"{os.path.basename((info.fname or b'?').decode())}:{(info.sname or b'?').decode()}"
+                   if libc.dladdr(h, ctypes.byref(info)) else hex(h))
+        mask = ctypes.c_uint32()
+        libc.pthread_sigmask(1, None, ctypes.byref(mask))       # SIG_BLOCK, 不改, 只读出现在的屏蔽字
+        return (f"C handler {who}, flags {old.flags:#x}, blocked in this thread: "
+                f"{bool(mask.value & (1 << (sig - 1)))}, Python handler {signal.getsignal(sig)!r}")
+    except Exception as e:
+        return repr(e)
 
 
 # ---------------- lint ----------------
@@ -240,17 +343,94 @@ def gen(p, seq, x, y, rx, ry, **kw):
     p.root.update()
 
 
-def window_info(pm):
+def all_windows(pm):
+    """这个程序的所有 NSWindow: 标题、位置大小(Tk 坐标, 点)、看不看得见、透明、阴影、层级。"""
+    out = []
     with pm._Pool():
-        win = pm._find_window("Claude Pet")
-        if not win:
-            return {"window": None}
-        view = pm.send(win, "contentView")
-        b = lambda obj, name: bool(pm.send(obj, name, restype=ctypes.c_bool))   # noqa: E731
-        return {"opaque": b(win, "isOpaque"), "shadow": b(win, "hasShadow"),
-                "ignores_mouse": b(win, "ignoresMouseEvents"), "view_flipped": b(view, "isFlipped"),
-                "level": pm.send(win, "level", restype=ctypes.c_long),
-                "behavior": pm.send(win, "collectionBehavior", restype=ctypes.c_ulong)}
+        app = pm.send(pm.cls("NSApplication"), "sharedApplication")
+        screen_h = pm.send(pm._array(pm.send(pm.cls("NSScreen"), "screens"))[0], "frame", restype=pm.CGRect).size.height
+        for w in pm._array(pm.send(app, "windows")):
+            f = pm.send(w, "frame", restype=pm.CGRect)
+            b = lambda name: bool(pm.send(w, name, restype=ctypes.c_bool))     # noqa: E731
+            out.append({"title": pm.pystr(pm.send(w, "title")), "class": pm.pystr(pm.send(w, "className")),
+                        "frame": (round(f.origin.x, 1), round(screen_h - f.origin.y - f.size.height, 1),
+                                  round(f.size.width, 1), round(f.size.height, 1)),
+                        "visible": b("isVisible"), "opaque": b("isOpaque"), "shadow": b("hasShadow"),
+                        "ignores_mouse": b("ignoresMouseEvents"),
+                        "level": pm.send(w, "level", restype=ctypes.c_long),
+                        "alpha": round(pm.send(w, "alphaValue", restype=ctypes.c_double), 2),
+                        "behavior": pm.send(w, "collectionBehavior", restype=ctypes.c_ulong)})
+    return out
+
+
+def tk_image_test(rep, p, pm):
+    """Tk 自己显示图片的几种办法(没有 CALayer 时桌宠用 Tk 的图片): 每种开一个小窗口画一个色块, 截图看哪种显示得出来。"""
+    import tkinter as tk
+
+    from PIL import Image, ImageStat, ImageTk
+    size, gap, x0, y0 = 100, 20, 40, 60
+
+    def square(color):
+        im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        im.paste(color + (255,), (10, 10, size - 10, size - 10))
+        return im
+
+    def png(im):
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return tk.PhotoImage(data=base64.b64encode(buf.getvalue()).decode())
+
+    red, blue, green = (230, 40, 40), (40, 80, 230), (40, 170, 60)
+    # (名字, 透明窗口?, 怎么做图片(None = 画布上的方块), 颜色, 像桌宠的窗口那样: 先在屏幕外 1x1、再 setup_window)
+    cases = [("ImageTk", True, ImageTk.PhotoImage, red, False),
+             ("PNG PhotoImage", True, png, blue, False),
+             ("canvas rectangle", True, None, green, False),
+             ("ImageTk in an opaque window", False, ImageTk.PhotoImage, red, False),
+             ("ImageTk set up like the pet window", True, ImageTk.PhotoImage, red, True),
+             ("PNG set up like the pet window", True, png, blue, True)]
+    wins, keep = [], []
+    for i, (name, clear, make, color, like_pet) in enumerate(cases):
+        w = tk.Toplevel(p.root)
+        title = f"tk test {i}"
+        w.title(title)
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        bg = "white"
+        if clear:
+            w.attributes("-transparent", True)
+            bg = "systemTransparent"
+        w.config(bg=bg)
+        if like_pet:
+            w.geometry("1x1+-10000+-10000")
+            w.update()
+            try:
+                pm.setup_window(title)
+            except Exception as e:
+                rep.info(f"Tk test {name}: setup_window {e!r}")
+        c = tk.Canvas(w, width=size, height=size, bg=bg, highlightthickness=0)
+        c.pack()
+        if make:
+            ph = make(square(color))
+            keep.append(ph)
+            c.create_image(0, 0, anchor="nw", image=ph)
+        else:
+            c.create_rectangle(10, 10, size - 10, size - 10, fill="#%02x%02x%02x" % color, outline="")
+        x = x0 + i * (size + gap)
+        w.geometry(f"{size}x{size}+{x}+{y0}")
+        wins.append((name, w, x - x0, color))
+    pump(p, 1.5)
+    shot = screenshot((x0, y0, len(cases) * (size + gap), size))
+    sc = shot.height / size
+    for name, w, dx, color in wins:
+        cx = (dx + size / 2) * sc
+        box = shot.crop((int(cx - 20 * sc), int(30 * sc), int(cx + 20 * sc), int(70 * sc)))
+        mean = [round(v) for v in ImageStat.Stat(box).mean]
+        seen = all(abs(m - c) < 45 for m, c in zip(mean, color))
+        rep.info(f"Tk test {name}: {'SHOWS' if seen else 'blank'} {mean}")
+    rep.image("tk-test", shot)
+    for _, w, _, _ in wins:
+        w.destroy()
+    pump(p, 0.3)
 
 
 def check_source(rep):
@@ -329,6 +509,7 @@ def check_source(rep):
     rep.check("single-instance lock", dp.already_running() is False)
     p = dp.Pet()
     p.root.winfo_pointerxy = lambda: (1, 1)       # 鼠标“在左上角”: 不管 Mac 上真鼠标停在哪, 结果都一样
+    rep.info(f"SIGTERM after start: {signal_state(signal.SIGTERM)}")
     shown = {}
     real_show = p.show
 
@@ -336,7 +517,6 @@ def check_source(rep):
         shown["img"] = img
         return real_show(img, pos)
     p.show = spy
-    shots = {}
     try:
         pump(p, 1.0)
         p.x = (p.left + p.right) / 2 - p.W / 2                 # 站到屏幕中间
@@ -345,11 +525,17 @@ def check_source(rep):
         ps = p.ps
         rep.info(f"ps={ps} k={p.k} area={p.left},{p.top},{p.right},{p.bottom} pos={p.x:.0f},{p.y:.0f} "
                  f"size={p.W}x{p.H} surface={'CALayer' if p.surface else 'Tk image'} "
-                 f"contentsAreFlipped={getattr(p.surface, 'flipped', None)} window={window_info(pm)}")
+                 f"contentsAreFlipped={getattr(p.surface, 'flipped', None)}")
+        for w in all_windows(pm):
+            rep.info(f"window {w}")
         if no_layer:
             rep.check("Tk image fallback in use", p.surface is None)
         else:
             rep.check("CALayer in use", p.surface is not None)
+        if p.surface is None:
+            photo = (p.photo.width(), p.photo.height()) if p.photo else None
+            rep.info(f"Tk canvas: items {p.canvas.find_all()}, bbox {p.canvas.bbox('all')}, photo {photo}, "
+                     f"canvas {p.canvas.winfo_width()}x{p.canvas.winfo_height()}, attributes {p.root.attributes()}")
         if want_ps:
             rep.check(f"pixel scale is {want_ps}", ps == want_ps, ps)
         rep.check("window size is whole points", p.W % ps == 0 and p.H % ps == 0, (p.W, p.H, ps))
@@ -371,7 +557,7 @@ def check_source(rep):
         del p.present
         m = compare_drawn(shown["img"], shot, bg)
         rep.info(f"screen vs frame: {m}")
-        shots["pet"] = shot
+        rep.image("pet", shot)
         rep.check("she shows on screen", m["visible"] > 12, m)
         rep.check("drawn right side up, as rendered", m["upright"] < 30 and m["upright"] + 5 < m["flipped"], m)
         rep.check("transparent around her", m["clear"] < 6, m)
@@ -382,24 +568,35 @@ def check_source(rep):
         ps = p.ps
         bx, by = p.pet_x + p.cw / 2, p.pet_y + p.ch * 0.6       # 她身上(窗口里的屏幕像素)
         ex, ey, rx, ry = bx / ps, by / ps, (p.x + bx) / ps, (p.y + by) / ps
-        # 右键(Tk 在 Mac 上是 2 号键)打开菜单; 截菜单, 再截背景
+        # 右键(Tk 在 Mac 上是 2 号键)打开菜单; 截菜单(连同四周一圈), 再截背景
         gen(p, "<Button-2>", ex, ey, rx, ry)
         pump(p, 0.5)
         if rep.check("right-click opens the menu", p.menu.win is not None):
-            mx, my = p.menu.pos
             mw, mh = p.menu.size
-            mshot = screenshot((mx, my, mw, mh))
-            p.menu.win.withdraw()
+            frame = next((w["frame"] for w in all_windows(pm) if w["title"] == dp.MENU_TITLE), None)
+            mwin = p.menu.win
+            tkgeo = (mwin.winfo_rootx(), mwin.winfo_rooty(), mwin.winfo_width(), mwin.winfo_height())
+            rep.info(f"menu: asked for {p.menu.pos} {p.menu.size}, Tk says {tkgeo}, window frame {frame}")
+            rep.check("menu window is where it was asked to be", frame is not None and all(
+                abs(a - b) <= 1 for a, b in zip(frame, (*p.menu.pos, mw, mh))), frame)
+            rep.image("screen-menu", screenshot())
+            fx, fy, fw, fh = frame or (*p.menu.pos, mw, mh)
+            pad = 24
+            region = (fx - pad, fy - pad, fw + 2 * pad, fh + 2 * pad)
+            mshot = screenshot(region)
+            mwin.withdraw()
             pump(p, 0.4)
-            mbg = screenshot((mx, my, mw, mh))
-            p.menu.win.deiconify()
-            sc = mshot.width / mw
-            c = max(2, int(3 * sc))
+            mbg = screenshot(region)
+            mwin.deiconify()
+            pump(p, 0.2)
+            sc = mshot.width / region[2]
+            L, T = int(round(pad * sc)), int(round(pad * sc))
+            R, B = int(round((pad + fw) * sc)), int(round((pad + fh) * sc))
+            c = max(2, int(round(2 * sc)))                       # 窗口四个角上 2x2 个点: 透明的话和背景一样
             corners = [mean_diff(mshot.crop(b), mbg.crop(b)) for b in
-                       ((0, 0, c, c), (mshot.width - c, 0, mshot.width, c), (0, mshot.height - c, c, mshot.height),
-                        (mshot.width - c, mshot.height - c, mshot.width, mshot.height))]
-            vis = mean_diff(mshot, mbg)
-            shots["menu"] = mshot
+                       ((L, T, L + c, T + c), (R - c, T, R, T + c), (L, B - c, L + c, B), (R - c, B - c, R, B))]
+            vis = mean_diff(mshot.crop((L, T, R, B)), mbg.crop((L, T, R, B)))
+            rep.image("menu", mshot)
             rep.check("menu shows", vis > 20, vis)
             rep.check("menu corners are transparent", max(corners) < 10, corners)
             pump(p, 2.2)                                         # 鼠标不在菜单上: 1.6 秒后自己收起
@@ -412,17 +609,20 @@ def check_source(rep):
         rep.check("Control-click opens the menu (and isn't a click)",
                   p.menu.win is not None and p.click_job is None and not p.ignore_release)
         p.menu.close()
-        # 拖动: 往左挪 80 点
+        # 拖动: 往左挪 80 点。按下的地方离刚才那下远一点、隔久一点, 不然 Tk 会当成双击(5 像素、0.5 秒以内)
+        pump(p, 0.7)
+        ey, ry = ey + 24, ry + 24
         x0 = p.x
         gen(p, "<ButtonPress-1>", ex, ey, rx, ry)
+        down = p.mouse_down
         gen(p, "<B1-Motion>", ex - 80, ey, rx - 80, ry)
         gen(p, "<ButtonRelease-1>", ex - 80, ey, rx - 80, ry)
         pump(p, 0.5)
         moved = (p.x - x0) / ps
         rep.check("drag moves her", abs(moved + 80) <= 1 and abs(p.root.winfo_x() - int(p.x / ps)) <= 1,
-                  f"moved {moved:.1f} pt, window x {p.root.winfo_x()} vs {p.x / ps:.1f}")
+                  f"moved {moved:.1f} pt, window x {p.root.winfo_x()} vs {p.x / ps:.1f}, pressed={down}")
         # 滚轮: 放大一档
-        rx, ry = rx - 80, ry
+        rx = rx - 80
         gen(p, "<MouseWheel>", ex, ey, rx, ry, delta=120)
         pump(p, 0.6)
         rep.check("mouse wheel resizes", abs(p.scale - 1.1) < 0.01 and p.W % ps == 0 and p.H % ps == 0,
@@ -436,7 +636,7 @@ def check_source(rep):
         # 菜单栏图标: 截一条菜单栏右边; 选菜单第一项(隐藏)
         sw = p.root.winfo_screenwidth()
         bar_h = max(24, p.top / p.ps)
-        shots["menubar"] = screenshot((sw - 420, 0, 420, bar_h))
+        rep.image("menubar", screenshot((sw - 420, 0, 420, bar_h)))
         if p.tray.hwnd:
             p.tray.choose(0)
             pump(p, 0.6)
@@ -454,22 +654,27 @@ def check_source(rep):
         rep.crash("menu bar / second copy")
 
     try:
-        rep.image("screens", side_by_side([shots.get("pet"), shots.get("menu"), shots.get("menubar")]))
+        tk_image_test(rep, p, pm)
     except Exception:
-        rep.crash("image")
+        rep.crash("Tk image test")
 
-    # 退出: SIGTERM(注销、kill) = 正常退出, 记住位置
-    os.kill(os.getpid(), signal.SIGTERM)
-    alive, end = True, time.time() + 6
+    # 退出: SIGTERM(注销、在终端里 kill)= 正常退出, 记住位置。信号从另一个进程发来, 和注销时一样
+    rep.info(f"SIGTERM before quitting: {signal_state(signal.SIGTERM)}")
+    t0 = time.time()
+    run(["kill", "-TERM", str(os.getpid())])
+    alive, quit_at, end = True, None, time.time() + 8
     while alive and time.time() < end:
         try:
             p.root.update()
+            if p.quitting and quit_at is None:
+                quit_at = round(time.time() - t0, 2)
             time.sleep(0.01)
         except tk.TclError:
             alive = False
     p.tray.stop()
     st = read_json(dp.SETTINGS_FILE)
-    rep.check("SIGTERM quits and saves her place", not alive and "cx" in st and st.get("panel") is True, st)
+    rep.check("SIGTERM quits and saves her place", not alive and "cx" in st and st.get("panel") is True,
+              f"quitting={p.quitting} (after {quit_at}s), still running={alive}, settings={st}")
     log = read_text(dp.LOG_FILE)
     rep.check("nothing in pet_error.log", not log.strip(), log[-3000:])
 
@@ -494,7 +699,7 @@ def check_app(rep, app):
         rep.check("licenses inside the app", names == ["LICENSE-artwork.md", "LICENSE.txt", "THIRD-PARTY-LICENSES.txt"],
                   names)
         third = read_text(os.path.join(lic, "THIRD-PARTY-LICENSES.txt"))
-        rep.check("Tcl/Tk license text was found", third and "license.terms not found" not in third,
+        rep.check("Tcl/Tk license text is there", "Regents of the University of California" in third,
                   f"{len(third)} chars")
         rep.check("atlas inside", os.path.exists(os.path.join(c, "Resources", "pet", "atlas.png")))
         rep.info(f"archs: {run(['lipo', '-archs', main]).stdout.strip()} | "
@@ -536,8 +741,8 @@ def check_app(rep, app):
     with open(settings, "w", encoding="utf-8") as f:
         json.dump({"lang": "zh", "panel": True, "autohide": False, "remind": False}, f)
     env = dict(os.environ, HOME=home)
-    env.pop("CLAUDE_PET_PIXEL_SCALE", None)
-    env.pop("CLAUDE_PET_NO_LAYER", None)
+    for key in ("CLAUDE_PET_PIXEL_SCALE", "CLAUDE_PET_NO_LAYER", "GH_TOKEN"):
+        env.pop(key, None)
     log_out = os.path.join(OUT, f"{rep.name}-stdout.txt")
     proc = None
     try:
@@ -554,10 +759,8 @@ def check_app(rep, app):
         box = dmask.getbbox()
         area = (box[2] - box[0]) * (box[3] - box[1]) if box else 0
         rep.check("she shows on screen", area > 120 * 120, box)
-        pet = after.crop((max(0, box[0] - 20), max(0, box[1] - 20), min(after.width, box[2] + 20),
-                          min(after.height, box[3] + 20))) if box else None
-        bar = after.crop((after.width - int(after.width * 0.3), 0, after.width, max(top, 30)))
-        rep.image("screens", side_by_side([pet, bar]))
+        rep.image("screen", after)
+        rep.image("menubar", after.crop((after.width - int(after.width * 0.4), 0, after.width, max(top, 30))))
         # 第二只: 发现已经开着, 叫第一只出来, 自己马上退出
         t0 = time.time()
         r = run([main], env=env, timeout=60)
