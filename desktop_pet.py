@@ -55,7 +55,7 @@ if MACOS:
     except Exception as _e:         # 万一加载不了: 退回 Tk 自己的透明窗口, 没有菜单栏图标
         MAC_IMPORT_ERROR = repr(_e)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FROZEN = bool(getattr(sys, "frozen", False))            # 打包运行(见 ClaudePet.spec)
 APP_DIR = os.path.dirname(sys.executable) if FROZEN else HERE           # exe 所在文件夹 / Mac 是 .app/Contents/MacOS
