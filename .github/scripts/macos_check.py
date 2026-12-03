@@ -584,23 +584,29 @@ def check_source(rep):
         gen(p, "<Button-2>", ex, ey, rx, ry)
         pump(p, 0.5)
         if rep.check("right-click opens the menu", p.menu.win is not None):
-            mw, mh = p.menu.size
-            frame = next((w["frame"] for w in all_windows(pm) if w["title"] == dp.MENU_TITLE), None)
-            mwin = p.menu.win
-            tkgeo = (mwin.winfo_rootx(), mwin.winfo_rooty(), mwin.winfo_width(), mwin.winfo_height())
-            rep.info(f"menu: asked for {p.menu.pos} {p.menu.size}, Tk says {tkgeo}, window frame {frame}")
-            rep.check("menu window is where it was asked to be", frame is not None and all(
-                abs(a - b) <= 1 for a, b in zip(frame, (*p.menu.pos, mw, mh))), frame)
-            rep.image("screen-menu", screenshot())
-            fx, fy, fw, fh = frame or (*p.menu.pos, mw, mh)
-            pad = 24
-            region = (fx - pad, fy - pad, fw + 2 * pad, fh + 2 * pad)
-            mshot = screenshot(region)
-            mwin.withdraw()
-            pump(p, 0.4)
-            mbg = screenshot(region)
-            mwin.deiconify()
-            pump(p, 0.2)
+            # 截图要花时间(macOS 26 上更慢): 截的时候先别让菜单自己收起(鼠标“不在菜单上”, 1.6 秒就收)
+            p.menu.poll = p.menu._schedule_leave = lambda *a: None
+            p.menu._cancel_leave()
+            try:
+                mw, mh = p.menu.size
+                frame = next((w["frame"] for w in all_windows(pm) if w["title"] == dp.MENU_TITLE), None)
+                mwin = p.menu.win
+                tkgeo = (mwin.winfo_rootx(), mwin.winfo_rooty(), mwin.winfo_width(), mwin.winfo_height())
+                rep.info(f"menu: asked for {p.menu.pos} {p.menu.size}, Tk says {tkgeo}, window frame {frame}")
+                rep.check("menu window is where it was asked to be", frame is not None and all(
+                    abs(a - b) <= 1 for a, b in zip(frame, (*p.menu.pos, mw, mh))), frame)
+                rep.image("screen-menu", screenshot())
+                fx, fy, fw, fh = frame or (*p.menu.pos, mw, mh)
+                pad = 24
+                region = (fx - pad, fy - pad, fw + 2 * pad, fh + 2 * pad)
+                mshot = screenshot(region)
+                mwin.withdraw()
+                pump(p, 0.4)
+                mbg = screenshot(region)
+                mwin.deiconify()
+                pump(p, 0.2)
+            finally:
+                del p.menu.poll, p.menu._schedule_leave
             sc = mshot.width / region[2]
             L, T = int(round(pad * sc)), int(round(pad * sc))
             R, B = int(round((pad + fw) * sc)), int(round((pad + fh) * sc))
@@ -611,7 +617,8 @@ def check_source(rep):
             rep.image("menu", mshot)
             rep.check("menu shows", vis > 20, vis)
             rep.check("menu corners are transparent", max(corners) < 10, corners)
-            pump(p, 2.2)                                         # 鼠标不在菜单上: 1.6 秒后自己收起
+            p.menu.away_since = None                             # 从现在起算: 鼠标不在菜单上, 1.6 秒后自己收起
+            pump(p, 2.2)
             rep.check("menu closes when the mouse stays away", p.menu.win is None)
         p.menu.close()
         # Control + 单击 = 右键; 松手不能再算一次单击
